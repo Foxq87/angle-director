@@ -76,11 +76,12 @@ app.get("/api/stats", (req, res) => {
 
 // ---------- fal helpers ----------
 
-async function callFal(endpoint, input) {
+async function callFal(endpoint, input, signal) {
   const res = await fetch(`https://fal.run/${endpoint}`, {
     method: "POST",
     headers: { Authorization: `Key ${FAL_KEY}`, "Content-Type": "application/json" },
     body: JSON.stringify(input),
+    signal,
   });
   const text = await res.text();
   if (!res.ok) throw new Error(`${endpoint} -> ${res.status}: ${text.slice(0, 400)}`);
@@ -91,11 +92,11 @@ async function callFal(endpoint, input) {
  * Calls the vision router with a list of model ids; on an error that looks like "unknown model",
  * drops the failing id so later calls go straight to the one that works.
  */
-async function callVision(models, input) {
+async function callVision(models, input, signal) {
   let lastError;
   while (models.length) {
     try {
-      return { out: await callFal(VISION_ENDPOINT, { ...input, model: models[0] }), model: models[0] };
+      return { out: await callFal(VISION_ENDPOINT, { ...input, model: models[0] }, signal), model: models[0] };
     } catch (e) {
       lastError = e;
       // Some models only run with reasoning on (slower, and it leaks into the output): skip those too.
@@ -145,12 +146,31 @@ let slotsBusy = 0;
 let heavyPending = 0;
 const slotLine = [];
 
-function acquireSlot() {
+// Every planner/preview/pose call gets CALL_TIMEOUT_MS (60 s) from the moment the phone asks, including time
+// spent waiting for a slot. Past that it is cancelled at fal, so it stops holding a slot and stops costing.
+const CALL_TIMEOUT_MS = Number(process.env.CALL_TIMEOUT_MS || 60000);
+class TimeoutError extends Error {}
+
+function acquireSlot(deadline) {
   if (slotsBusy < FAL_SLOTS) {
     slotsBusy++;
     return Promise.resolve();
   }
-  return new Promise((resolve) => slotLine.push(resolve));
+  return new Promise((resolve, reject) => {
+    let timer;
+    const take = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    if (deadline) {
+      timer = setTimeout(() => {
+        const i = slotLine.indexOf(take);
+        if (i >= 0) slotLine.splice(i, 1);
+        reject(new TimeoutError("waited too long for a fal slot"));
+      }, Math.max(0, deadline - Date.now()));
+    }
+    slotLine.push(take);
+  });
 }
 
 function releaseSlot() {
@@ -159,10 +179,10 @@ function releaseSlot() {
   else slotsBusy--;
 }
 
-async function heavy(fn) {
+async function heavy(fn, deadline) {
   heavyPending++;
   try {
-    await acquireSlot();
+    await acquireSlot(deadline);
     try {
       return await fn();
     } finally {
@@ -337,8 +357,9 @@ app.post("/api/direct", async (req, res) => {
     const taken = Array.isArray(req.body.taken) ? req.body.taken.slice(0, 3) : [];
     const avoid = Array.isArray(req.body.avoid) ? req.body.avoid.slice(0, 8).map((t) => String(t).slice(0, 40)) : [];
     const hintedType = typeOf(req.body.type); // from the app: user's choice or the live coach's best guess
+    const deadline = t0 + CALL_TIMEOUT_MS;
     if (MOCK) {
-      await heavy(() => sleep(600));
+      await heavy(() => sleep(600), deadline);
       const ms = Date.now() - t0;
       track(req, "direct", ms);
       const takenTitles = new Set(taken.map((t) => t.title));
@@ -347,15 +368,29 @@ app.post("/api/direct", async (req, res) => {
       return res.json({ type, tips, poses: type === "person" ? MOCK_POSES : [], image_url: image, ms, mock: true });
     }
     const imageUrl = UPLOAD ? await uploadDataUri(image) : image;
-    const { out } = await heavy(() =>
-      callVision(DIRECTOR_MODELS, {
-        image_urls: [imageUrl],
-        system_prompt: directorPrompt(count, taken, hintedType, avoid),
-        prompt: "Direct me. Return the JSON only.",
-        temperature: 0.7,
-        max_tokens: 700,
-      })
-    );
+    let out;
+    try {
+      ({ out } = await heavy(
+        () =>
+          callVision(
+            DIRECTOR_MODELS,
+            {
+              image_urls: [imageUrl],
+              system_prompt: directorPrompt(count, taken, hintedType, avoid),
+              prompt: "Direct me. Return the JSON only.",
+              temperature: 0.7,
+              max_tokens: 700,
+            },
+            AbortSignal.timeout(Math.max(1, deadline - Date.now()))
+          ),
+        deadline
+      ));
+    } catch (e) {
+      if (e instanceof TimeoutError || e.name === "TimeoutError" || e.name === "AbortError") {
+        throw new TimeoutError(`Planner timed out after ${CALL_TIMEOUT_MS / 1000}s`);
+      }
+      throw e;
+    }
     const data = parseJson(out.output);
     const type = hintedType || typeOf(data.type) || "product";
     const planned = (data.tips || []).map((t) => ({
@@ -379,24 +414,62 @@ app.post("/api/direct", async (req, res) => {
     track(req, "direct", ms, cost);
     res.json({ type, tips, poses, image_url: imageUrl, ms, cost });
   } catch (e) {
-    console.error(e);
-    res.status(500).json({ error: e.message });
+    sendError(res, e);
   }
 });
 
+/** Mock render honouring the same 60 s rule; MOCK_RENDER_MS makes it slow on purpose to test timeouts. */
+async function mockRender(t0) {
+  const deadline = t0 + CALL_TIMEOUT_MS;
+  const ms = Number(process.env.MOCK_RENDER_MS || 1200 + Math.random() * 1000);
+  await heavy(async () => {
+    if (Date.now() + ms > deadline) {
+      await sleep(Math.max(0, deadline - Date.now()));
+      throw new TimeoutError(`Timed out after ${CALL_TIMEOUT_MS / 1000}s (fal is busy)`);
+    }
+    await sleep(ms);
+  }, deadline);
+}
+
+function sendError(res, e) {
+  if (e instanceof TimeoutError) return res.status(504).json({ error: e.message, timeout: true });
+  console.error(e);
+  res.status(500).json({ error: e.message });
+}
+
 // ---------- image renders (angles and poses) ----------
 
-/** One fal image render inside our slot budget; logs queue vs render time. Returns {url, cost}. */
+/** One fal image render inside our slot budget and the 60 s limit; logs queue vs render time. Returns {url, cost}. */
 async function renderImage(endpoint, input, t0, label) {
   let startedAt = 0; // when fal actually began rendering (the rest of the time was spent in fal's queue)
-  const { data: out } = await heavy(() =>
-    fal.subscribe(endpoint, {
-      onQueueUpdate: (u) => {
-        if (u.status === "IN_PROGRESS" && !startedAt) startedAt = Date.now();
-      },
-      input,
-    })
-  );
+  let requestId;
+  const deadline = t0 + CALL_TIMEOUT_MS;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(0, deadline - Date.now()));
+  let out;
+  try {
+    ({ data: out } = await heavy(
+      () =>
+        fal.subscribe(endpoint, {
+          input,
+          abortSignal: controller.signal,
+          onEnqueue: (id) => (requestId = id),
+          onQueueUpdate: (u) => {
+            if (u.status === "IN_PROGRESS" && !startedAt) startedAt = Date.now();
+          },
+        }),
+      deadline
+    ));
+  } catch (e) {
+    if (controller.signal.aborted || e instanceof TimeoutError) {
+      if (requestId) fal.queue.cancel(endpoint, { requestId }).catch(() => {}); // stop it at fal too
+      console.warn(`  ${label}: cancelled after ${((Date.now() - t0) / 1000).toFixed(0)}s (${startedAt ? "was rendering" : "still queued"})`);
+      throw new TimeoutError(`Timed out after ${CALL_TIMEOUT_MS / 1000}s (fal is busy)`);
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
   const img = out.images?.[0];
   const mp = img?.width && img?.height ? (img.width * img.height) / 1e6 : 1;
   if (startedAt) {
@@ -413,7 +486,7 @@ app.post("/api/preview", async (req, res) => {
     const { image, tip } = req.body;
     if (!image || !tip) return res.status(400).json({ error: "image or tip missing" });
     if (MOCK) {
-      await heavy(() => sleep(1200 + Math.random() * 800));
+      await mockRender(t0);
       const ms = Date.now() - t0;
       track(req, "preview", ms);
       return res.json({ url: image, ms, mock: true });
@@ -439,8 +512,7 @@ app.post("/api/preview", async (req, res) => {
     track(req, "preview", ms, cost);
     res.json({ url, ms, cost });
   } catch (e) {
-    console.error(e);
-    res.status(500).json({ error: e.message });
+    sendError(res, e);
   }
 });
 
@@ -452,7 +524,7 @@ app.post("/api/pose", async (req, res) => {
     const { image, pose } = req.body;
     if (!image || !pose?.prompt) return res.status(400).json({ error: "image or pose missing" });
     if (MOCK) {
-      await heavy(() => sleep(1500 + Math.random() * 1000));
+      await mockRender(t0);
       const ms = Date.now() - t0;
       track(req, "pose", ms);
       return res.json({ url: image, ms, mock: true });
@@ -477,8 +549,7 @@ app.post("/api/pose", async (req, res) => {
     track(req, "pose", ms, cost);
     res.json({ url, ms, cost });
   } catch (e) {
-    console.error(e);
-    res.status(500).json({ error: e.message });
+    sendError(res, e);
   }
 });
 
@@ -597,6 +668,7 @@ app.get("/api/health", (req, res) => {
     mock: MOCK,
     models: { live: LIVE_MODELS[0], director: DIRECTOR_MODELS[0], preview: ANGLE_ENDPOINT, pose: POSE_ENDPOINT, preview_steps: PREVIEW_STEPS },
     fal_slots: FAL_SLOTS,
+    call_timeout_s: CALL_TIMEOUT_MS / 1000,
     token_required: Boolean(APP_TOKEN),
   });
 });

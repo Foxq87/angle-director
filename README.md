@@ -10,6 +10,8 @@ Other camera assistants say "move up". Angle Director shows you the better photo
 
 **Fast by design.** Planning and rendering start the moment you press the shutter, so the previews are usually ready by the time you open the photo. The server enforces big, distinct camera moves (45°+ orbits, strong low/high angles, real zoom changes) because small tweaks render as copies of the photo. Tap the photo thumbnail to compare any preview with your shot (drag the divider), or pick "Match this angle".
 
+**Nothing is lost, nothing hangs.** Every generation (photo, angles, poses) is kept in an in-app library (the four-square button; never written to your photo gallery), including results that arrive after you've moved on to a newer photo. Any render that takes longer than 60 s is cancelled at fal so it stops holding a slot and stops costing; its card offers "Tap to retry".
+
 Built for the fal Generative Media Hackathon (Istanbul, Nov 2026), Dev track.
 
 ```

@@ -9,6 +9,9 @@ struct ContentView: View {
     @ObservedObject private var server = ServerStatus.shared
 
     @State private var showSettings = false
+    @State private var showLibrary = false
+    @State private var openViewerAfterLibrary = false
+    @ObservedObject private var library = LibraryStore.shared
     @AppStorage("liveCues") private var liveCues = true          // real-time suggestions on/off
     @AppStorage("showDebug") private var showDebug = false        // Vision boxes (Settings)
     @AppStorage("autoGenerate") private var autoGenerate = true   // start previews at the shutter (Settings)
@@ -88,6 +91,17 @@ struct ContentView: View {
         .fullScreenCover(isPresented: $vm.viewerOpen) {
             PhotoViewer(vm: vm, accent: accent) { generateNow(collapsed: false) }
         }
+        .fullScreenCover(isPresented: $showLibrary, onDismiss: {
+            if openViewerAfterLibrary {
+                openViewerAfterLibrary = false
+                vm.viewerOpen = true
+            }
+        }) {
+            LibraryView { entry in
+                vm.restore(entry)
+                openViewerAfterLibrary = true
+            }
+        }
         .task { await server.keepChecking() }
         .sheet(isPresented: $showSettings, onDismiss: { Task { await server.refresh() } }) { SettingsSheet() }
     }
@@ -111,8 +125,30 @@ struct ContentView: View {
 
     private var topBar: some View {
         VStack(spacing: 4) {
-            HStack(spacing: 8) {
-                RoundIcon(systemName: "gearshape", size: 40) { showSettings = true }
+            HStack(alignment: .top, spacing: 8) {
+                VStack(spacing: 10) {
+                    RoundIcon(systemName: "gearshape", size: 40) { showSettings = true }
+                    Button {
+                        showLibrary = true
+                    } label: {
+                        Image(systemName: "square.grid.2x2.fill")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 48, height: 48)
+                            .glassCircle()
+                            .overlay(alignment: .topTrailing) {
+                                if !library.entries.isEmpty {
+                                    Text("\(library.entries.count)")
+                                        .font(.caption2.bold()).foregroundStyle(.black)
+                                        .padding(.horizontal, 5).frame(minWidth: 18, minHeight: 18)
+                                        .background(accent, in: Capsule())
+                                        .offset(x: 4, y: -4)
+                                }
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Library of past generations")
+                }
                 Spacer(minLength: 0)
                 ShootTypeSelector(detected: coach.shootType, selected: coach.typeOverride) { coach.setTypeOverride($0) }
                 Spacer(minLength: 0)
@@ -372,7 +408,11 @@ struct PreviewCard: View {
                 if let image {
                     Image(uiImage: image).resizable().scaledToFill()
                 } else if failed {
-                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.secondary)
+                    VStack(spacing: 6) {
+                        Image(systemName: "arrow.clockwise.circle").font(.title2)
+                        Text("Timed out or failed\nTap to retry").font(.caption2).multilineTextAlignment(.center)
+                    }
+                    .foregroundStyle(.white.opacity(0.75))
                 } else if waiting {
                     Image(systemName: "figure.stand").font(.largeTitle).foregroundStyle(.white.opacity(0.4))
                 } else {
@@ -510,6 +550,7 @@ struct PhotoViewer: View {
     @Environment(\.dismiss) private var dismiss
     @State private var pickedItem: PhotosPickerItem?
     @State private var compareID: UUID?   // a preview (angle or pose) shown against the original
+    @State private var savedID: UUID?     // last preview saved to Photos (only when you ask)
 
     private struct Result: Identifiable { let id: UUID; let title: String; let image: UIImage?; let isPose: Bool; let failed: Bool }
 
@@ -527,7 +568,7 @@ struct PhotoViewer: View {
                 }
                 Spacer()
                 PhotosPicker(selection: $pickedItem, matching: .images) {
-                    Label("Library", systemImage: "photo.on.rectangle").font(.subheadline.weight(.semibold))
+                    Label("Photos", systemImage: "photo.on.rectangle").font(.subheadline.weight(.semibold))
                         .padding(.horizontal, 14).frame(height: 40).glassCapsule()
                 }
             }
@@ -598,10 +639,28 @@ struct PhotoViewer: View {
                             PreviewCard(title: (item.isPose ? "Pose · " : "") + item.title, image: item.image, ms: nil,
                                         failed: item.failed, isSelected: compareID == item.id, accent: accent)
                                 .scaleEffect(0.8).frame(width: 106, height: 141)
-                                .onTapGesture { if item.image != nil { compareID = (compareID == item.id ? nil : item.id) } }
+                                .onTapGesture {
+                                    if item.image != nil {
+                                        compareID = (compareID == item.id ? nil : item.id)
+                                    } else if item.failed {
+                                        if let card = vm.cards.first(where: { $0.id == item.id }) { vm.retry(card) }
+                                        else if let pose = vm.poses.first(where: { $0.id == item.id }) { vm.openPose(pose) }
+                                    }
+                                }
                         }
                     }
                     .padding(.horizontal, 16)
+                }
+                if let id = compareID, let item = results.first(where: { $0.id == id }), let image = item.image {
+                    Button {
+                        Task { savedID = await DirectorViewModel.save(image) ? id : nil }
+                    } label: {
+                        Label(savedID == id ? "Saved to Photos" : "Save to Photos",
+                              systemImage: savedID == id ? "checkmark" : "square.and.arrow.down")
+                            .font(.subheadline.weight(.semibold)).padding(.horizontal, 14).frame(height: 36).glassCapsule()
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(savedID == id)
                 }
                 if let id = compareID, let card = vm.cards.first(where: { $0.id == id }), card.image != nil {
                     Button {

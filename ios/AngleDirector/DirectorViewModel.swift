@@ -103,7 +103,8 @@ final class DirectorViewModel: ObservableObject {
         photoID = UUID()
     }
 
-    private static func save(_ photo: UIImage) async -> Bool {
+    /// Saves to the photo gallery (only for your own shots, or when you tap Save on a preview).
+    static func save(_ photo: UIImage) async -> Bool {
         let access = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard access == .authorized || access == .limited else { return false }
         do {
@@ -125,6 +126,8 @@ final class DirectorViewModel: ObservableObject {
     func generate(type: ShootType?, forced: Bool, collapsed: Bool = false) async {
         guard let photo = lastPhoto, generatedFor != photoID || cards.isEmpty else { return }
         generatedFor = photoID
+        let item = photoID // library entry for this photo; results land there even after a newer photo
+        LibraryStore.shared.begin(id: item, photo: photo, type: type)
         promptTask?.cancel()
         showGeneratePrompt = false
         let run = UUID()
@@ -151,15 +154,16 @@ final class DirectorViewModel: ObservableObject {
         cards = [hero]
         sourceImage = uri
         status = "Rendering “\(heroTip.title)”, planning 2 more…"
-        async let heroDone: Void = render(hero, image: uri, run: run)
+        async let heroDone: Void = render(hero, image: uri, run: run, item: item)
 
         do {
             let plan: DirectResponse = try await API.post(
                 "api/direct", body: DirectRequest(image: uri, count: 2, taken: [heroTip], type: forced ? type?.rawValue : nil,
-                                            avoid: recentTitles))
+                                            avoid: recentTitles), timeout: Self.callTimeout)
             if runID == run {
                 Spend.shared.add(plan.cost)
                 planType = plan.type.flatMap(ShootType.init(rawValue:)) ?? type
+                LibraryStore.shared.setType(planType, for: item)
                 sourceImage = plan.imageUrl ?? uri
                 // Pose ideas (people only) appear as a tab; their images render when the tab is opened.
                 poses = (plan.poses ?? []).map { PoseCard(id: $0.id, pose: $0) }
@@ -170,7 +174,7 @@ final class DirectorViewModel: ObservableObject {
                 let source = plan.imageUrl ?? uri // the server uploaded the photo once; reuse its URL
                 await withTaskGroup(of: Void.self) { group in
                     for card in rest {
-                        group.addTask { await self.render(card, image: source, run: run) }
+                        group.addTask { await self.render(card, image: source, run: run, item: item) }
                     }
                 }
             }
@@ -184,16 +188,35 @@ final class DirectorViewModel: ObservableObject {
         }
     }
 
-    private func render(_ card: Card, image: String, run: UUID) async {
+    /// The server gives up after 60 s; the app waits a little longer so it gets the server's answer.
+    static let callTimeout: TimeInterval = 65
+
+    private func render(_ card: Card, image: String, run: UUID, item: UUID) async {
         do {
-            let preview: PreviewResponse = try await API.post("api/preview", body: PreviewRequest(image: image, tip: card.tip))
+            let preview: PreviewResponse = try await API.post("api/preview", body: PreviewRequest(image: image, tip: card.tip),
+                                                              timeout: Self.callTimeout)
             Spend.shared.add(preview.cost)
             guard let urlString = preview.url else { throw APIError.message("No image returned") }
             let image = try await API.loadImage(urlString)
-            update(card.id, run) { $0.image = image; $0.ms = preview.ms }
+            LibraryStore.shared.add(to: item, previewID: card.id, title: card.tip.title, image: image, tip: card.tip, ms: preview.ms)
+            update(card.id, run) { $0.image = image; $0.ms = preview.ms; $0.failed = nil }
         } catch {
-            update(card.id, run) { $0.failed = error.localizedDescription }
+            update(card.id, run) { $0.failed = Self.describe(error) }
         }
+    }
+
+    private static func describe(_ error: Error) -> String {
+        let text = error.localizedDescription
+        if text.localizedCaseInsensitiveContains("timed out") { return "Timed out" }
+        return text
+    }
+
+    /// Renders a failed or timed-out angle again (tap the card).
+    func retry(_ card: Card) {
+        guard card.failed != nil, let source = sourceImage, let item = generatedFor else { return }
+        let run = runID
+        update(card.id, run) { $0.failed = nil; $0.image = nil; $0.ms = nil }
+        Task { await render(card, image: source, run: run, item: item) }
     }
 
     private func update(_ id: UUID, _ run: UUID, _ change: (inout Card) -> Void) {
@@ -207,7 +230,7 @@ final class DirectorViewModel: ObservableObject {
     func showPoses() async {
         tab = .poses
         cardsCollapsed = false
-        guard let source = sourceImage else { return }
+        guard let source = sourceImage, let item = generatedFor else { return }
         let todo = poses.filter { !$0.started }
         guard !todo.isEmpty else { return }
         let run = runID
@@ -216,20 +239,23 @@ final class DirectorViewModel: ObservableObject {
         defer { if runID == run { posesBusy = false } }
         await withTaskGroup(of: Void.self) { group in
             for card in todo {
-                group.addTask { await self.renderPose(card, image: source, run: run) }
+                group.addTask { await self.renderPose(card, image: source, run: run, item: item) }
             }
         }
     }
 
-    private func renderPose(_ card: PoseCard, image: String, run: UUID) async {
+    private func renderPose(_ card: PoseCard, image: String, run: UUID, item: UUID) async {
         do {
-            let result: PreviewResponse = try await API.post("api/pose", body: PoseRequest(image: image, pose: card.pose))
+            let result: PreviewResponse = try await API.post("api/pose", body: PoseRequest(image: image, pose: card.pose),
+                                                             timeout: Self.callTimeout)
             Spend.shared.add(result.cost)
             guard let urlString = result.url else { throw APIError.message("No image returned") }
             let image = try await API.loadImage(urlString)
-            updatePose(card.id, run) { $0.image = image; $0.ms = result.ms }
+            LibraryStore.shared.add(to: item, previewID: card.id, title: card.pose.title, image: image,
+                                    posePrompt: card.pose.prompt, ms: result.ms)
+            updatePose(card.id, run) { $0.image = image; $0.ms = result.ms; $0.failed = nil }
         } catch {
-            updatePose(card.id, run) { $0.failed = error.localizedDescription }
+            updatePose(card.id, run) { $0.failed = Self.describe(error) }
         }
     }
 
@@ -239,8 +265,44 @@ final class DirectorViewModel: ObservableObject {
     }
 
     func openPose(_ card: PoseCard) {
+        if card.failed != nil { retryPose(card); return }
         guard card.image != nil else { return }
         poseDemo = card
+    }
+
+    private func retryPose(_ card: PoseCard) {
+        guard let source = sourceImage, let item = generatedFor else { return }
+        let run = runID
+        updatePose(card.id, run) { $0.failed = nil; $0.image = nil; $0.ms = nil }
+        Task { await renderPose(card, image: source, run: run, item: item) }
+    }
+
+    // MARK: - Library
+
+    /// Reopens a past generation as the current photo: compare, match its angles, show its poses.
+    func restore(_ entry: LibraryEntry) {
+        let store = LibraryStore.shared
+        guard let photo = store.image(entry.photoFile) else { return }
+        runID = UUID()
+        busy = false
+        posesBusy = false
+        selectedID = nil
+        lastPhoto = photo
+        photoID = entry.id
+        generatedFor = entry.id
+        sourceImage = photo.jpegDataURI(maxSide: 640) // lets you retry or add poses later
+        planType = entry.type.flatMap(ShootType.init(rawValue:))
+        cards = entry.previews.filter { !$0.isPose }.map {
+            Card(id: $0.id, tip: $0.tip ?? Tip(title: $0.title, horizontalAngle: 0, verticalAngle: 0, zoom: 5),
+                 image: store.image($0.file), ms: $0.ms)
+        }
+        poses = entry.previews.filter(\.isPose).map {
+            PoseCard(id: $0.id, pose: Pose(title: $0.title, prompt: $0.posePrompt ?? ""), image: store.image($0.file),
+                     ms: $0.ms, started: true)
+        }
+        tab = .angles
+        cardsCollapsed = true
+        status = "Opened from your library"
     }
 
     var readyCount: Int { cards.filter { $0.image != nil }.count + poses.filter { $0.image != nil }.count }
@@ -249,6 +311,7 @@ final class DirectorViewModel: ObservableObject {
     // MARK: - Ghost
 
     func toggle(_ card: Card) {
+        if card.failed != nil { retry(card); return }
         guard card.image != nil else { return }
         if selectedID == card.id {
             selectedID = nil
