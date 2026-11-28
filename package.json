@@ -1,0 +1,19 @@
+{
+  "name": "angle-director",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "GenAI photoshoot director: live camera tips with AI previews of better angles, powered by fal.",
+  "scripts": {
+    "start": "node server.js",
+    "mock": "MOCK=1 node server.js",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "dependencies": {
+    "@fal-ai/client": "^1.11.0",
+    "express": "^4.21.2"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

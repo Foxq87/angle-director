@@ -1,0 +1,286 @@
+import AVFoundation
+import SwiftUI
+import UIKit
+
+/// Back camera: live preview, a ~10 Hz frame stream for on-device analysis, zoom, and photo capture.
+/// Uses the triple / dual-wide virtual camera when present so 0.5x, 1x, 2x, 3x/5x switch lenses for real.
+/// In the Simulator (no camera) it plays a synthetic scene so the whole UI can be developed on a Mac.
+final class CameraManager: NSObject, ObservableObject {
+    let session = AVCaptureSession()
+
+    @Published var permissionDenied = false
+    @Published private(set) var zoomPresets: [CGFloat] = [1, 2]
+    @Published private(set) var displayZoom: CGFloat = 1
+    @Published private(set) var simulatedFrame: UIImage? // Simulator only
+
+    /// Called on the video queue about 10 times a second with a portrait frame.
+    var onFrame: ((CVPixelBuffer) -> Void)?
+
+    private let photoOutput = AVCapturePhotoOutput()
+    private let videoOutput = AVCaptureVideoDataOutput()
+    private let sessionQueue = DispatchQueue(label: "angle-director.session")
+    private let videoQueue = DispatchQueue(label: "angle-director.video")
+    private var device: AVCaptureDevice?
+    private var wideBase: CGFloat = 1 // device zoom factor that the UI calls "1x"
+    private var continuation: CheckedContinuation<UIImage, Error>?
+    private var frameCount = 0
+
+    private let bufferLock = NSLock()
+    private var _latest: CVPixelBuffer?
+
+    /// The most recent camera frame (thread safe).
+    func latestPixelBuffer() -> CVPixelBuffer? {
+        bufferLock.lock(); defer { bufferLock.unlock() }
+        return _latest
+    }
+
+    private func setLatest(_ buffer: CVPixelBuffer) {
+        bufferLock.lock(); _latest = buffer; bufferLock.unlock()
+    }
+
+    // MARK: - Start
+
+    func start() {
+        #if targetEnvironment(simulator)
+        startSimulatedFeed()
+        #else
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            configureAndRun()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { granted in
+                if granted {
+                    self.configureAndRun()
+                } else {
+                    DispatchQueue.main.async { self.permissionDenied = true }
+                }
+            }
+        default:
+            permissionDenied = true
+        }
+        #endif
+    }
+
+    func stop() {
+        sessionQueue.async { if self.session.isRunning { self.session.stopRunning() } }
+    }
+
+    private func configureAndRun() {
+        sessionQueue.async {
+            if self.session.inputs.isEmpty { self.configure() }
+            if !self.session.isRunning { self.session.startRunning() }
+        }
+    }
+
+    private func configure() {
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        session.sessionPreset = .photo
+
+        // Prefer virtual multi-lens devices so zoom presets switch lenses optically.
+        let types: [AVCaptureDevice.DeviceType] = [
+            .builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera,
+        ]
+        guard
+            let device = types.lazy.compactMap({ AVCaptureDevice.default($0, for: .video, position: .back) }).first,
+            let input = try? AVCaptureDeviceInput(device: device),
+            session.canAddInput(input), session.canAddOutput(photoOutput), session.canAddOutput(videoOutput)
+        else { return }
+
+        session.addInput(input)
+        session.addOutput(photoOutput)
+
+        videoOutput.videoSettings = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+        ]
+        videoOutput.alwaysDiscardsLateVideoFrames = true
+        videoOutput.setSampleBufferDelegate(self, queue: videoQueue)
+        session.addOutput(videoOutput)
+        if let connection = videoOutput.connection(with: .video), connection.isVideoRotationAngleSupported(90) {
+            connection.videoRotationAngle = 90 // portrait frames, so Vision sees the image upright
+        }
+
+        self.device = device
+        let lenses = device.constituentDevices.map(\.deviceType)
+        let switchOvers = device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat(truncating: $0) }
+        let hasUltraWide = lenses.contains(.builtInUltraWideCamera)
+        wideBase = hasUltraWide ? (switchOvers.first ?? 2) : 1
+
+        var presets: [CGFloat] = hasUltraWide ? [0.5, 1, 2] : [1, 2]
+        if lenses.contains(.builtInTelephotoCamera), let teleFactor = switchOvers.last {
+            let tele = (teleFactor / wideBase).rounded()
+            if tele > 2 { presets.append(tele) }
+        }
+        DispatchQueue.main.async { self.zoomPresets = presets }
+        applyZoom(1)
+    }
+
+    // MARK: - Zoom
+
+    /// `factor` is what the user sees (0.5x, 1x, 2x ...), not the raw device factor.
+    func setZoom(_ factor: CGFloat) {
+        DispatchQueue.main.async { self.displayZoom = factor }
+        #if !targetEnvironment(simulator)
+        sessionQueue.async { self.applyZoom(factor) }
+        #endif
+    }
+
+    private func applyZoom(_ factor: CGFloat) {
+        guard let device else { return }
+        let raw = min(max(factor * wideBase, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
+        do {
+            try device.lockForConfiguration()
+            device.ramp(toVideoZoomFactor: raw, withRate: 12)
+            device.unlockForConfiguration()
+        } catch {
+            print("zoom failed: \(error)")
+        }
+    }
+
+    // MARK: - Photo
+
+    /// Takes a full-resolution portrait photo.
+    func capture() async throws -> UIImage {
+        #if targetEnvironment(simulator)
+        guard let frame = simulatedFrame else { throw APIError.message("No simulated frame yet") }
+        return frame
+        #else
+        return try await withCheckedThrowingContinuation { cont in
+            sessionQueue.async {
+                guard self.session.isRunning else {
+                    cont.resume(throwing: APIError.message("Camera is not running"))
+                    return
+                }
+                self.continuation = cont
+                if let connection = self.photoOutput.connection(with: .video),
+                   connection.isVideoRotationAngleSupported(90) {
+                    connection.videoRotationAngle = 90
+                }
+                self.photoOutput.capturePhoto(with: AVCapturePhotoSettings(), delegate: self)
+            }
+        }
+        #endif
+    }
+
+    // MARK: - Simulator feed
+
+    #if targetEnvironment(simulator)
+    private var simTimer: Timer?
+    private var simTime: Double = 0
+
+    private func startSimulatedFeed() {
+        zoomPresets = [0.5, 1, 2, 3]
+        simTimer?.invalidate()
+        simTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.simTime += 0.1
+            // The "subject" drifts slowly so scene-change detection and cues have something to react to.
+            if self.simulatedFrame == nil || Int(self.simTime * 10) % 5 == 0 {
+                let image = SyntheticScene.render(time: self.simTime, zoom: self.displayZoom)
+                self.simulatedFrame = image
+                if let buffer = SyntheticScene.pixelBuffer(from: image) { self.setLatest(buffer) }
+            }
+            if let buffer = self.latestPixelBuffer() {
+                self.videoQueue.async { self.onFrame?(buffer) }
+            }
+        }
+    }
+    #endif
+}
+
+extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        setLatest(buffer)
+        frameCount += 1
+        if frameCount % 3 == 0 { onFrame?(buffer) } // ~10 Hz from a 30 fps stream
+    }
+}
+
+extension CameraManager: AVCapturePhotoCaptureDelegate {
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        let cont = continuation
+        continuation = nil
+        if let error {
+            cont?.resume(throwing: error)
+            return
+        }
+        guard let data = photo.fileDataRepresentation(), let image = UIImage(data: data) else {
+            cont?.resume(throwing: APIError.message("Could not read the photo"))
+            return
+        }
+        cont?.resume(returning: image)
+    }
+}
+
+/// Live camera feed as a SwiftUI view.
+struct CameraPreview: UIViewRepresentable {
+    let session: AVCaptureSession
+
+    final class PreviewView: UIView {
+        override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+        var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+    }
+
+    func makeUIView(context: Context) -> PreviewView {
+        let view = PreviewView()
+        view.previewLayer.session = session
+        view.previewLayer.videoGravity = .resizeAspectFill
+        return view
+    }
+
+    func updateUIView(_ uiView: PreviewView, context: Context) {}
+}
+
+// MARK: - Synthetic scene (Simulator only, but compiled everywhere so previews work)
+
+enum SyntheticScene {
+    static let size = CGSize(width: 720, height: 960) // 3:4 portrait, like the real photo preset
+
+    static func render(time: Double, zoom: CGFloat) -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+            let c = ctx.cgContext
+            let w = size.width, h = size.height
+            // Sky and ground
+            let sky = CGGradient(colorsSpace: nil,
+                                 colors: [UIColor(red: 0.98, green: 0.62, blue: 0.38, alpha: 1).cgColor,
+                                          UIColor(red: 0.35, green: 0.45, blue: 0.75, alpha: 1).cgColor] as CFArray,
+                                 locations: [0, 1])!
+            c.drawLinearGradient(sky, start: CGPoint(x: 0, y: h * 0.6), end: CGPoint(x: 0, y: 0), options: [])
+            UIColor(red: 0.18, green: 0.26, blue: 0.2, alpha: 1).setFill()
+            c.fill(CGRect(x: 0, y: h * 0.6, width: w, height: h * 0.4))
+            UIColor(red: 1, green: 0.85, blue: 0.5, alpha: 1).setFill()
+            c.fillEllipse(in: CGRect(x: w * 0.68, y: h * 0.4, width: 90, height: 90))
+
+            // A small "person" that drifts left and right
+            let s = 0.6 * zoom
+            let cx = w * (0.5 + 0.22 * sin(time * 0.35))
+            let bodyH = 220 * s, bodyW = 90 * s, head = 64 * s
+            let feetY = h * 0.78
+            UIColor(white: 0.08, alpha: 1).setFill()
+            UIBezierPath(roundedRect: CGRect(x: cx - bodyW / 2, y: feetY - bodyH, width: bodyW, height: bodyH),
+                         cornerRadius: 30 * s).fill()
+            UIColor(red: 0.85, green: 0.68, blue: 0.55, alpha: 1).setFill()
+            c.fillEllipse(in: CGRect(x: cx - head / 2, y: feetY - bodyH - head * 0.95, width: head, height: head))
+        }
+    }
+
+    static func pixelBuffer(from image: UIImage) -> CVPixelBuffer? {
+        guard let cg = image.cgImage else { return nil }
+        var buffer: CVPixelBuffer?
+        let attrs = [kCVPixelBufferCGImageCompatibilityKey: true, kCVPixelBufferCGBitmapContextCompatibilityKey: true] as CFDictionary
+        CVPixelBufferCreate(kCFAllocatorDefault, cg.width, cg.height, kCVPixelFormatType_32BGRA, attrs, &buffer)
+        guard let buffer else { return nil }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        guard let ctx = CGContext(data: CVPixelBufferGetBaseAddress(buffer), width: cg.width, height: cg.height,
+                                  bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        else { return nil }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
+        return buffer
+    }
+}

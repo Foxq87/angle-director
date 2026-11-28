@@ -1,0 +1,455 @@
+import SwiftUI
+
+struct ContentView: View {
+    @StateObject private var camera = CameraManager()
+    @StateObject private var coach = LiveCoach()
+    @StateObject private var vm = DirectorViewModel()
+    @ObservedObject private var spend = Spend.shared
+
+    @State private var showDebug = false
+    @State private var showSettings = false
+
+    static let accent = Color(red: 1.0, green: 0.83, blue: 0.3)
+    private var accent: Color { Self.accent }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            cameraLayer.ignoresSafeArea()
+
+            // Ghost: the selected AI preview over the live camera, to match against.
+            if let ghost = vm.ghostImage {
+                FillImage(image: ghost)
+                    .ignoresSafeArea()
+                    .opacity(vm.ghostOpacity)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+
+            ThirdsGrid().ignoresSafeArea().allowsHitTesting(false)
+
+            if showDebug {
+                DebugOverlay(geometry: coach.geometry).ignoresSafeArea().allowsHitTesting(false)
+            }
+
+            if coach.motionAvailable {
+                LevelIndicator(roll: coach.roll).allowsHitTesting(false)
+            }
+
+            if vm.flash { Color.white.ignoresSafeArea().allowsHitTesting(false) }
+
+            VStack(spacing: 10) {
+                topBar
+                CuePill(cue: coach.cue, accent: accent) { zoom in camera.setZoom(zoom) }
+                if !vm.status.isEmpty {
+                    Text(vm.status)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.85))
+                        .shadow(radius: 3)
+                }
+                Spacer()
+                bottomPanel
+            }
+
+            if camera.permissionDenied {
+                Text("Camera access is off.\nEnable it in Settings → Angle Director.")
+                    .multilineTextAlignment(.center)
+                    .padding()
+                    .background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: vm.selectedID)
+        .animation(.spring(duration: 0.35), value: vm.showGeneratePrompt)
+        .animation(.spring(duration: 0.35), value: coach.cue)
+        .onAppear {
+            camera.start()
+            coach.start(camera: camera)
+        }
+        .onChange(of: vm.selectedID) {
+            coach.setTarget(vm.selectedCard?.tip, ghost: vm.ghostImage)
+        }
+        .sheet(isPresented: $showSettings) { SettingsSheet() }
+    }
+
+    @ViewBuilder private var cameraLayer: some View {
+        #if targetEnvironment(simulator)
+        if let frame = camera.simulatedFrame { FillImage(image: frame) } else { Color.black }
+        #else
+        CameraPreview(session: camera.session)
+        #endif
+    }
+
+    // MARK: - Top bar
+
+    private var topBar: some View {
+        HStack(spacing: 10) {
+            RoundIcon(systemName: "gearshape") { showSettings = true }
+            Spacer()
+            VStack(spacing: 1) {
+                (Text("Angle").bold() + Text("Director").bold().foregroundColor(accent)).font(.subheadline)
+                Text(String(format: "$%.4f · %d calls · %@", spend.dollars, spend.calls, coach.cloudStatus))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.7))
+            }
+            Spacer()
+            RoundIcon(systemName: showDebug ? "eye.fill" : "eye") { showDebug.toggle() }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+    }
+
+    // MARK: - Bottom panel
+
+    private var bottomPanel: some View {
+        VStack(spacing: 12) {
+            if !vm.cards.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(vm.cards) { card in
+                            PreviewCard(card: card, isSelected: vm.selectedID == card.id, accent: accent)
+                                .onTapGesture { vm.toggle(card) }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if vm.selectedID != nil {
+                HStack(spacing: 10) {
+                    Image(systemName: "circle.lefthalf.filled").foregroundStyle(.secondary)
+                    Slider(value: $vm.ghostOpacity, in: 0...0.8).tint(accent)
+                    if let score = coach.matchScore {
+                        Text("Match \(Int(score * 100))%")
+                            .font(.caption.monospacedDigit().bold())
+                            .foregroundStyle(score > 0.75 ? .green : .white)
+                    }
+                }
+                .padding(.horizontal, 24)
+            }
+
+            if vm.showGeneratePrompt {
+                Button {
+                    Task { await vm.generate() }
+                } label: {
+                    Label("Generate better angles", systemImage: "sparkles")
+                        .font(.headline)
+                        .padding(.horizontal, 20)
+                        .frame(height: 48)
+                        .background(accent, in: Capsule())
+                        .foregroundStyle(.black)
+                }
+                .transition(.scale.combined(with: .opacity))
+            }
+
+            ZoomRow(presets: camera.zoomPresets, current: camera.displayZoom, accent: accent) { camera.setZoom($0) }
+
+            HStack {
+                Button {
+                    if vm.lastPhoto != nil { vm.showGeneratePrompt.toggle() }
+                } label: {
+                    Group {
+                        if let photo = vm.lastPhoto {
+                            Image(uiImage: photo).resizable().scaledToFill()
+                        } else {
+                            Color.white.opacity(0.12)
+                        }
+                    }
+                    .frame(width: 52, height: 52)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(.white.opacity(0.6), lineWidth: 1))
+                }
+
+                Spacer()
+
+                Button {
+                    Task { await vm.shoot(camera: camera) }
+                } label: {
+                    Circle()
+                        .strokeBorder(.white, lineWidth: 4)
+                        .background(Circle().fill(.white.opacity(0.85)).padding(7))
+                        .frame(width: 78, height: 78)
+                }
+                .accessibilityLabel("Take photo")
+
+                Spacer()
+
+                Group {
+                    if vm.busy {
+                        ProgressView().tint(.white).frame(width: 52, height: 52)
+                    } else if !vm.cards.isEmpty {
+                        RoundIcon(systemName: "xmark", size: 52) { vm.clear() }
+                    } else {
+                        Color.clear.frame(width: 52, height: 52)
+                    }
+                }
+            }
+            .padding(.horizontal, 28)
+        }
+        .padding(.top, 24)
+        .padding(.bottom, 8)
+        .background(LinearGradient(colors: [.clear, .black.opacity(0.7)], startPoint: .top, endPoint: .center).ignoresSafeArea())
+    }
+}
+
+// MARK: - Cue pill
+
+struct CuePill: View {
+    let cue: Cue
+    let accent: Color
+    let onZoom: (CGFloat) -> Void
+
+    var body: some View {
+        let tappable = cue.kind == .zoom && cue.zoom != nil
+        Button {
+            if let zoom = cue.zoom { onZoom(zoom) }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: cue.icon)
+                    .font(.headline)
+                    .foregroundStyle(cue.kind == .ok ? .green : accent)
+                Text(cue.text)
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                if tappable {
+                    Text("TAP").font(.caption2.bold()).foregroundStyle(.black)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(accent, in: Capsule())
+                }
+                if cue.source == .cloud {
+                    Image(systemName: "sparkle").font(.caption2).foregroundStyle(.white.opacity(0.6))
+                }
+            }
+            .padding(.horizontal, 18)
+            .frame(height: 44)
+            .glassCapsule()
+        }
+        .buttonStyle(.plain)
+        .disabled(!tappable)
+        .id(cue.text)
+        .transition(.asymmetric(insertion: .scale(scale: 0.9).combined(with: .opacity), removal: .opacity))
+        .accessibilityLabel(cue.text)
+    }
+}
+
+// MARK: - Preview card (image + short title only: the picture is the guidance)
+
+struct PreviewCard: View {
+    let card: DirectorViewModel.Card
+    let isSelected: Bool
+    let accent: Color
+
+    var body: some View {
+        ZStack(alignment: .bottomLeading) {
+            Group {
+                if let image = card.image {
+                    Image(uiImage: image).resizable().scaledToFill()
+                } else if card.failed != nil {
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.secondary)
+                } else {
+                    ProgressView().tint(.white)
+                }
+            }
+            .frame(width: 132, height: 176)
+            .background(Color.white.opacity(0.08))
+            .clipped()
+
+            Text(card.tip.title)
+                .font(.caption.bold())
+                .lineLimit(1)
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .background(.black.opacity(0.6), in: Capsule())
+                .padding(6)
+        }
+        .overlay(alignment: .topTrailing) {
+            if let ms = card.ms {
+                Text(String(format: "%.1fs", ms / 1000))
+                    .font(.caption2.monospacedDigit())
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(.black.opacity(0.6), in: Capsule())
+                    .padding(6)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(isSelected ? accent : .white.opacity(0.2), lineWidth: isSelected ? 3 : 1))
+    }
+}
+
+// MARK: - Small pieces
+
+struct ZoomRow: View {
+    let presets: [CGFloat]
+    let current: CGFloat
+    let accent: Color
+    let onSelect: (CGFloat) -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ForEach(presets, id: \.self) { zoom in
+                let selected = abs(zoom - current) < 0.01
+                Button {
+                    onSelect(zoom)
+                } label: {
+                    Text(zoom < 1 ? ".5" : "\(Int(zoom))" + (selected ? "x" : ""))
+                        .font(.caption.bold().monospacedDigit())
+                        .foregroundStyle(selected ? accent : .white)
+                        .frame(width: 38, height: 38)
+                        .background(.black.opacity(0.45), in: Circle())
+                }
+            }
+        }
+        .padding(4)
+        .background(.black.opacity(0.25), in: Capsule())
+    }
+}
+
+struct RoundIcon: View {
+    let systemName: String
+    var size: CGFloat = 44
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.body.weight(.semibold))
+                .foregroundStyle(.white)
+                .frame(width: size, height: size)
+                .glassCircle()
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Aspect-fill image that matches the camera preview's framing.
+struct FillImage: View {
+    let image: UIImage
+    var body: some View {
+        GeometryReader { geo in
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(width: geo.size.width, height: geo.size.height)
+                .clipped()
+        }
+    }
+}
+
+struct ThirdsGrid: View {
+    var body: some View {
+        GeometryReader { geo in
+            Path { path in
+                let w = geo.size.width, h = geo.size.height
+                for i in 1...2 {
+                    let x = w * CGFloat(i) / 3, y = h * CGFloat(i) / 3
+                    path.move(to: CGPoint(x: x, y: 0)); path.addLine(to: CGPoint(x: x, y: h))
+                    path.move(to: CGPoint(x: 0, y: y)); path.addLine(to: CGPoint(x: w, y: y))
+                }
+            }
+            .stroke(.white.opacity(0.22), lineWidth: 1)
+        }
+    }
+}
+
+/// A short line that stays level with the world; turns yellow when the phone is level.
+struct LevelIndicator: View {
+    let roll: Double
+    var body: some View {
+        let level = abs(roll) < 1.5
+        HStack(spacing: 0) {
+            Rectangle().frame(width: 36, height: 2)
+            Rectangle().frame(width: 40, height: 2).opacity(0)
+            Rectangle().frame(width: 36, height: 2)
+        }
+        .foregroundStyle(level ? ContentView.accent : .white.opacity(0.7))
+        .rotationEffect(.degrees(level ? 0 : -roll))
+        .animation(.linear(duration: 0.1), value: roll)
+    }
+}
+
+/// Shows what the on-device Vision models see (eye button). Useful in the demo.
+struct DebugOverlay: View {
+    let geometry: SceneGeometry
+    var body: some View {
+        GeometryReader { geo in
+            let frame = Self.feedRect(in: geo.size)
+            ZStack(alignment: .topLeading) {
+                if let s = geometry.subject {
+                    Rectangle()
+                        .stroke(.green, lineWidth: 2)
+                        .frame(width: s.width * frame.width, height: s.height * frame.height)
+                        .offset(x: frame.minX + s.minX * frame.width, y: frame.minY + s.minY * frame.height)
+                }
+                if let f = geometry.face {
+                    Rectangle()
+                        .stroke(.yellow, lineWidth: 2)
+                        .frame(width: f.width * frame.width, height: f.height * frame.height)
+                        .offset(x: frame.minX + f.minX * frame.width, y: frame.minY + f.minY * frame.height)
+                }
+            }
+        }
+    }
+
+    /// The 3:4 camera feed, aspect-filled into the screen.
+    static func feedRect(in size: CGSize) -> CGRect {
+        let aspect: CGFloat = 3.0 / 4.0
+        var w = size.width, h = size.width / aspect
+        if h < size.height { h = size.height; w = h * aspect }
+        return CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2, width: w, height: h)
+    }
+}
+
+struct SettingsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var url = UserDefaults.standard.string(forKey: "serverURL") ?? ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("https://xxxx.trycloudflare.com", text: $url)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                } header: {
+                    Text("Server URL")
+                } footer: {
+                    Text("Now using \(API.baseURL.absoluteString). Leave empty for the build default.")
+                }
+                Section("Session") {
+                    LabeledContent("Session id", value: String(API.sessionID.prefix(8)))
+                }
+            }
+            .navigationTitle("Settings")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        UserDefaults.standard.set(url.trimmingCharacters(in: .whitespaces), forKey: "serverURL")
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+}
+
+// MARK: - Liquid Glass on iOS 26+, material before that
+
+extension View {
+    @ViewBuilder func glassCapsule() -> some View {
+        if #available(iOS 26.0, *) {
+            self.glassEffect(.regular.tint(.black.opacity(0.35)), in: Capsule())
+        } else {
+            self.background(.ultraThinMaterial, in: Capsule())
+        }
+    }
+
+    @ViewBuilder func glassCircle() -> some View {
+        if #available(iOS 26.0, *) {
+            self.glassEffect(.regular.tint(.black.opacity(0.2)), in: Circle())
+        } else {
+            self.background(.ultraThinMaterial, in: Circle())
+        }
+    }
+}
