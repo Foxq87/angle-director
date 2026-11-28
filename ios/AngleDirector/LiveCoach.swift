@@ -77,6 +77,16 @@ final class LiveCoach: ObservableObject {
     private var forceCloud = false
 
     private(set) var target: Tip?
+    /// The user's on/off switch for live suggestions. Off: no cues shown, no cloud calls (and no cost).
+    var cuesEnabled = true {
+        didSet {
+            guard cuesEnabled != oldValue else { return }
+            cloudCue = nil
+            cloudStatus = cuesEnabled ? "cloud: on" : "cues off"
+            if cuesEnabled { forceCloud = true }
+        }
+    }
+
     /// True while previews render: the fal account only runs 2 requests at once, so cloud cues step aside.
     var cloudPaused = false {
         didSet {
@@ -294,7 +304,8 @@ final class LiveCoach: ObservableObject {
     // MARK: - Cloud cue
 
     private func maybeAskCloud(now: Date) {
-        guard !cloudPaused,
+        guard cuesEnabled,
+              !cloudPaused,
               !cloudInFlight,
               now >= cloudBackoffUntil,
               now.timeIntervalSince(lastCloudSent) >= cloudInterval,

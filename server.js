@@ -201,7 +201,7 @@ function shortTitle(text, fallback) {
 
 // ---------- 1) /api/direct: look at the captured photo, propose better angles (+ poses for people) ----------
 
-function directorPrompt(count, taken, type) {
+function directorPrompt(count, taken, type, avoid = []) {
   const takenText = taken.length
     ? `\nThese viewpoints are ALREADY being rendered, so do not repeat or closely resemble them: ${taken
         .map((t) => `"${t.title}" (horizontal_angle ${t.horizontal_angle}, vertical_angle ${t.vertical_angle}, zoom ${t.zoom})`)
@@ -213,6 +213,10 @@ function directorPrompt(count, taken, type) {
   return `You are a world-class photography director. Study the photo: subject, background, light, composition.
 ${typeText}
 Propose exactly ${count} DIFFERENT camera viewpoints that would make a clearly better photo of the same subject.${takenText}
+${avoid.length ? `Recently suggested for this user (offer fresh ideas instead): ${avoid.map((t) => `"${t}"`).join(", ")}.` : ""}
+Every viewpoint must be a BIG change that anyone instantly sees: orbit at least 45° (horizontal_angle 45-100 or 260-315),
+or a strong height change (vertical_angle -30 to -20, or 35 to 80), or a strong distance change (zoom 7.5-10 or 0-2.5).
+Small tweaks (10° turns, zoom 5 to 6) render as copies of the photo and are useless.
 Each must be reachable by the photographer (walk around the subject, crouch, raise the phone, step closer or back).
 
 Camera parameters (they drive an AI that re-renders the scene from the new viewpoint):
@@ -222,14 +226,93 @@ Camera parameters (they drive an AI that re-renders the scene from the new viewp
 
 Make them clearly different from each other${taken.length ? " and from the ones already rendering" : ""} (e.g. one low, one orbit, one tighter or higher).
 
-If people are the subject ("person"), ALSO suggest exactly 3 poses for them: natural, flattering, doable in seconds and suited to the setting
-(e.g. look away over the shoulder, hand in pocket, cross the legs or ankles, lean on a wall or railing that is really there, sit on a step,
-walk toward the camera, arms crossed, touch the collar, laugh looking down). Each pose has a short title and one sentence describing the new
-pose of the SAME person precisely enough for an image editor. For "product" and "view", "poses" is an empty list.
+If people are the subject ("person"), ALSO suggest exactly 3 poses for them, suited to the setting and clearly DIFFERENT from how they
+stand now and from each other. Each must be a BOLD change of body position that is obvious in a photo (never subtle tweaks like "relax your
+shoulders" or "weight on back leg"): e.g. arms crossed with a confident smile, hands in the hair, sitting on a step or the ground, walking
+toward the camera mid-stride, leaning back against a real wall or railing, looking back over the shoulder with the body turned away,
+hand on hip with the other arm relaxed, jumping. Each pose has a short title and one sentence that says exactly where the arms, hands,
+legs, head and gaze go, precisely enough for an image editor. For "product" and "view", "poses" is an empty list.
 
 Answer with ONLY valid JSON, no markdown:
 {"type":"person|product|view","tips":[{"title":"2-4 words, e.g. Low hero angle","horizontal_angle":0,"vertical_angle":-25,"zoom":5}],
  "poses":[{"title":"2-4 words, e.g. Look to the right","prompt":"The person turns their head and shoulders to look to their right, hands relaxed."}]}`;
+}
+
+// ---------- make every suggested viewpoint a real, distinct change ----------
+// A weak move (10° orbit, zoom 5 -> 6) renders as a copy of the photo. Tested on real photos: orbits of 45-90°,
+// vertical -30/+35 and zoom 7.5+/2.5- all produce clearly new perspectives.
+
+const signedOrbit = (h) => {
+  const a = ((Number(h) % 360) + 360) % 360;
+  return a > 180 ? a - 360 : a; // -180..180, + = to the subject's right
+};
+
+function moveKind(t) {
+  const orbit = signedOrbit(t.horizontal_angle);
+  if (Math.abs(orbit) >= 30) return orbit > 0 ? "orbit-right" : "orbit-left";
+  if (t.vertical_angle <= -10) return "low";
+  if (t.vertical_angle >= 20) return "high";
+  if (t.zoom >= 6.5) return "closer";
+  if (t.zoom <= 3.5) return "wider";
+  return "none";
+}
+
+function strengthen(t) {
+  let orbit = signedOrbit(t.horizontal_angle);
+  let v = t.vertical_angle;
+  let z = t.zoom;
+  if (Math.abs(orbit) >= 10) orbit = Math.sign(orbit) * Math.min(100, Math.max(45, Math.abs(orbit)));
+  else orbit = 0;
+  if (v < -5) v = Math.min(v, -25);
+  else if (v > 8) v = Math.max(v, 35);
+  if (z > 5.5) z = Math.max(z, 7.5);
+  else if (z < 4.5) z = Math.min(z, 2.5);
+  return { ...t, horizontal_angle: (orbit + 360) % 360, vertical_angle: v, zoom: z };
+}
+
+const POOL = {
+  person: [
+    { title: "Low hero angle", horizontal_angle: 0, vertical_angle: -25, zoom: 5 },
+    { title: "Three-quarter left", horizontal_angle: 315, vertical_angle: 0, zoom: 6 },
+    { title: "Side profile close-up", horizontal_angle: 90, vertical_angle: 0, zoom: 7.5 },
+    { title: "High and close", horizontal_angle: 0, vertical_angle: 35, zoom: 7.5 },
+    { title: "Wide with the setting", horizontal_angle: 0, vertical_angle: 0, zoom: 2.5 },
+  ],
+  product: [
+    { title: "Raised 3/4 view", horizontal_angle: 45, vertical_angle: 30, zoom: 6.5 },
+    { title: "Top-down flat lay", horizontal_angle: 0, vertical_angle: 80, zoom: 6 },
+    { title: "Low hero angle", horizontal_angle: 0, vertical_angle: -20, zoom: 7.5 },
+    { title: "Side view", horizontal_angle: 90, vertical_angle: 10, zoom: 6 },
+    { title: "Macro close-up", horizontal_angle: 0, vertical_angle: 15, zoom: 9 },
+  ],
+  view: [
+    { title: "Wide, low horizon", horizontal_angle: 0, vertical_angle: -10, zoom: 2.5 },
+    { title: "High overview", horizontal_angle: 0, vertical_angle: 40, zoom: 3 },
+    { title: "Turn to the left", horizontal_angle: 315, vertical_angle: 0, zoom: 4 },
+    { title: "Turn to the right", horizontal_angle: 45, vertical_angle: 0, zoom: 4 },
+    { title: "Tighter detail", horizontal_angle: 0, vertical_angle: 0, zoom: 7.5 },
+  ],
+};
+
+/** Strong moves only, one per kind, none repeating what's already rendering; gaps filled from the pool. */
+function diversify(tips, count, taken, type) {
+  const used = new Set(taken.map((t) => moveKind(strengthen({ horizontal_angle: 0, vertical_angle: 0, zoom: 5, ...t }))));
+  const out = [];
+  for (const t of tips.map(strengthen)) {
+    const kind = moveKind(t);
+    if (kind === "none" || used.has(kind)) continue;
+    used.add(kind);
+    out.push(t);
+    if (out.length === count) return out;
+  }
+  for (const t of POOL[type] || POOL.person) {
+    const kind = moveKind(t);
+    if (used.has(kind) || taken.some((x) => x.title === t.title)) continue;
+    used.add(kind);
+    out.push(t);
+    if (out.length === count) break;
+  }
+  return out;
 }
 
 const MOCK_POSES = [
@@ -252,13 +335,14 @@ app.post("/api/direct", async (req, res) => {
     // The app may already be rendering one angle (it starts "Low hero angle" right away): plan the rest.
     const count = clamp(req.body.count, 1, 3, 3);
     const taken = Array.isArray(req.body.taken) ? req.body.taken.slice(0, 3) : [];
+    const avoid = Array.isArray(req.body.avoid) ? req.body.avoid.slice(0, 8).map((t) => String(t).slice(0, 40)) : [];
     const hintedType = typeOf(req.body.type); // from the app: user's choice or the live coach's best guess
     if (MOCK) {
       await heavy(() => sleep(600));
       const ms = Date.now() - t0;
       track(req, "direct", ms);
       const takenTitles = new Set(taken.map((t) => t.title));
-      const tips = MOCK_TIPS.filter((t) => !takenTitles.has(t.title)).slice(0, count);
+      const tips = diversify(MOCK_TIPS.filter((t) => !takenTitles.has(t.title)), count, taken, hintedType || "person");
       const type = hintedType || "person";
       return res.json({ type, tips, poses: type === "person" ? MOCK_POSES : [], image_url: image, ms, mock: true });
     }
@@ -266,20 +350,21 @@ app.post("/api/direct", async (req, res) => {
     const { out } = await heavy(() =>
       callVision(DIRECTOR_MODELS, {
         image_urls: [imageUrl],
-        system_prompt: directorPrompt(count, taken, hintedType),
+        system_prompt: directorPrompt(count, taken, hintedType, avoid),
         prompt: "Direct me. Return the JSON only.",
-        temperature: 0.4,
+        temperature: 0.7,
         max_tokens: 700,
       })
     );
     const data = parseJson(out.output);
-    const tips = (data.tips || []).slice(0, count).map((t) => ({
+    const type = hintedType || typeOf(data.type) || "product";
+    const planned = (data.tips || []).map((t) => ({
       title: shortTitle(t.title, "New angle"),
       horizontal_angle: clamp(t.horizontal_angle, 0, 360, 0),
       vertical_angle: clamp(t.vertical_angle, -30, 90, 0),
       zoom: clamp(t.zoom, 0, 10, 5),
     }));
-    const type = hintedType || typeOf(data.type) || "product";
+    const tips = diversify(planned, count, taken, type);
     const poses =
       type === "person"
         ? (data.poses || []).slice(0, 3).map((p) => ({
@@ -289,6 +374,8 @@ app.post("/api/direct", async (req, res) => {
         : [];
     const ms = Date.now() - t0;
     const cost = Number(out.usage?.cost || 0);
+    const fmt = (t) => `${t.title} (h${t.horizontal_angle} v${t.vertical_angle} z${t.zoom})`;
+    console.log(`  plan: ${type} | asked ${planned.map(fmt).join(", ")} | using ${tips.map(fmt).join(", ")} | poses ${poses.map((p) => p.title).join(", ") || "-"}`);
     track(req, "direct", ms, cost);
     res.json({ type, tips, poses, image_url: imageUrl, ms, cost });
   } catch (e) {
@@ -370,7 +457,7 @@ app.post("/api/pose", async (req, res) => {
       track(req, "pose", ms);
       return res.json({ url: image, ms, mock: true });
     }
-    const edit = `${pose.prompt} Keep the same person, face, hair, clothes, background, lighting and camera framing. Realistic smartphone photo.`;
+    const edit = `The person changes pose: ${pose.prompt} The new pose must be clearly different from the original photo. Keep the same person, face, hair, clothes, background and lighting. Realistic photo.`;
     const input =
       POSE_ENDPOINT === ANGLE_ENDPOINT
         ? {

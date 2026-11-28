@@ -34,6 +34,14 @@ final class DirectorViewModel: ObservableObject {
     @Published var posesBusy = false
     @Published var poseDemo: PoseCard?   // full-screen pose to show the subject
     @Published var planType: ShootType?
+    @Published var viewerOpen = false     // full-screen view of the last photo (thumbnail tap)
+    @Published private(set) var photoID = UUID()          // changes with every new photo
+    @Published private(set) var generatedFor: UUID?       // the photo the current previews belong to
+    private var recentTitles: [String] = []               // sent as "avoid" so repeated generates differ
+    private var heroRotation = 0
+
+    /// Previews exist for the photo on screen (or are being made for it).
+    var hasPreviewsForPhoto: Bool { generatedFor == photoID && !cards.isEmpty }
     @Published var busy = false
     @Published var selectedID: UUID?
     @Published var ghostOpacity: Double = 0.4
@@ -44,12 +52,21 @@ final class DirectorViewModel: ObservableObject {
     /// Rendered the moment you tap Generate, without waiting for the planner (saves its ~5 s on the first
     /// card). Picked per shoot type: low flatters people, a raised 3/4 view shows products, a wider and slightly
     /// lower view gives scenery foreground depth.
-    static func heroTip(for type: ShootType?) -> Tip {
+    /// Strong moves only (weak ones render as copies of the photo); alternates between two per type.
+    static func heroTip(for type: ShootType?, rotation: Int = 0) -> Tip {
+        let options: [Tip]
         switch type {
-        case .product: Tip(title: "Raised 3/4 view", horizontalAngle: 30, verticalAngle: 30, zoom: 6)
-        case .view: Tip(title: "Wide, low horizon", horizontalAngle: 0, verticalAngle: -10, zoom: 3)
-        default: Tip(title: "Low hero angle", horizontalAngle: 0, verticalAngle: -25, zoom: 5)
+        case .product:
+            options = [Tip(title: "Raised 3/4 view", horizontalAngle: 45, verticalAngle: 30, zoom: 6.5),
+                       Tip(title: "Top-down flat lay", horizontalAngle: 0, verticalAngle: 80, zoom: 6)]
+        case .view:
+            options = [Tip(title: "Wide, low horizon", horizontalAngle: 0, verticalAngle: -10, zoom: 2.5),
+                       Tip(title: "High overview", horizontalAngle: 0, verticalAngle: 40, zoom: 3)]
+        default:
+            options = [Tip(title: "Low hero angle", horizontalAngle: 0, verticalAngle: -25, zoom: 5),
+                       Tip(title: "Side profile close-up", horizontalAngle: 90, verticalAngle: 0, zoom: 7.5)]
         }
+        return options[rotation % options.count]
     }
 
     private var runID = UUID()
@@ -68,7 +85,7 @@ final class DirectorViewModel: ObservableObject {
         do {
             let photo = try await camera.capture()
             offerGenerate(for: photo)
-            status = await Self.save(photo) ? "Saved to Photos ✓" : "Photo taken (Photos access is off)"
+            status = await Self.save(photo) ? "Saved · tap the photo to see it" : "Photo taken (Photos access is off)"
         } catch {
             status = "Error: \(error.localizedDescription)"
         }
@@ -78,16 +95,12 @@ final class DirectorViewModel: ObservableObject {
     func usePicked(_ photo: UIImage) {
         offerGenerate(for: photo)
         status = "Photo loaded"
+        viewerOpen = true
     }
 
     private func offerGenerate(for photo: UIImage) {
         lastPhoto = photo
-        showGeneratePrompt = true
-        promptTask?.cancel()
-        promptTask = Task {
-            try? await Task.sleep(for: .seconds(15))
-            if !Task.isCancelled { showGeneratePrompt = false }
-        }
+        photoID = UUID()
     }
 
     private static func save(_ photo: UIImage) async -> Bool {
@@ -109,8 +122,9 @@ final class DirectorViewModel: ObservableObject {
     /// which render as soon as they arrive. The server keeps all of them inside the account's fal slots.
     /// `type` picks the instant first card; it's sent to the planner only when the user set it (`forced`).
     /// In auto mode the planner decides from the full photo, including whether to offer poses.
-    func generate(type: ShootType?, forced: Bool) async {
-        guard let photo = lastPhoto else { return }
+    func generate(type: ShootType?, forced: Bool, collapsed: Bool = false) async {
+        guard let photo = lastPhoto, generatedFor != photoID || cards.isEmpty else { return }
+        generatedFor = photoID
         promptTask?.cancel()
         showGeneratePrompt = false
         let run = UUID()
@@ -120,7 +134,7 @@ final class DirectorViewModel: ObservableObject {
         cards = []
         poses = []
         tab = .angles
-        cardsCollapsed = false
+        cardsCollapsed = collapsed
         planType = type
         sourceImage = nil
         defer { if runID == run { busy = false } }
@@ -131,7 +145,8 @@ final class DirectorViewModel: ObservableObject {
             return
         }
         let start = Date()
-        let heroTip = Self.heroTip(for: type)
+        let heroTip = Self.heroTip(for: type, rotation: heroRotation)
+        heroRotation += 1
         let hero = Card(id: UUID(), tip: heroTip)
         cards = [hero]
         sourceImage = uri
@@ -140,7 +155,8 @@ final class DirectorViewModel: ObservableObject {
 
         do {
             let plan: DirectResponse = try await API.post(
-                "api/direct", body: DirectRequest(image: uri, count: 2, taken: [heroTip], type: forced ? type?.rawValue : nil))
+                "api/direct", body: DirectRequest(image: uri, count: 2, taken: [heroTip], type: forced ? type?.rawValue : nil,
+                                            avoid: recentTitles))
             if runID == run {
                 Spend.shared.add(plan.cost)
                 planType = plan.type.flatMap(ShootType.init(rawValue:)) ?? type
@@ -148,6 +164,7 @@ final class DirectorViewModel: ObservableObject {
                 // Pose ideas (people only) appear as a tab; their images render when the tab is opened.
                 poses = (plan.poses ?? []).map { PoseCard(id: $0.id, pose: $0) }
                 let rest = plan.tips.prefix(2).map { Card(id: $0.id, tip: $0) }
+                recentTitles = Array(([heroTip.title] + rest.map(\.tip.title) + recentTitles).prefix(8))
                 cards += rest
                 status = "Rendering \(cards.count) angles…"
                 let source = plan.imageUrl ?? uri // the server uploaded the photo once; reuse its URL
@@ -251,6 +268,7 @@ final class DirectorViewModel: ObservableObject {
         poses = []
         tab = .angles
         cardsCollapsed = false
+        generatedFor = nil
         status = ""
     }
 }

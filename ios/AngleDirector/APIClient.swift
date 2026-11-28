@@ -137,6 +137,7 @@ struct DirectRequest: Encodable {
     var count = 3
     var taken: [Tip] = [] // angles already rendering, so the planner picks different ones
     var type: String?     // shoot type from the user or the live coach
+    var avoid: [String] = [] // titles suggested recently, so repeated generates bring fresh ideas
 }
 struct DirectResponse: Decodable {
     let type: String?

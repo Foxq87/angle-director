@@ -8,6 +8,8 @@ Other camera assistants say "move up". Angle Director shows you the better photo
 
 **It suggests poses.** For portraits, a Poses tab shows the *same person* in 3 suggested poses (e.g. "Look over your shoulder", "Hand in pocket"), rendered by fal from your photo. Tap one to show it full screen to your subject. Previews can be tucked away while they render.
 
+**Fast by design.** Planning and rendering start the moment you press the shutter, so the previews are usually ready by the time you open the photo. The server enforces big, distinct camera moves (45°+ orbits, strong low/high angles, real zoom changes) because small tweaks render as copies of the photo. Tap the photo thumbnail to compare any preview with your shot (drag the divider), or pick "Match this angle".
+
 Built for the fal Generative Media Hackathon (Istanbul, Nov 2026), Dev track.
 
 ```

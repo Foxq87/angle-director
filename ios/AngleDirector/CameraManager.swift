@@ -106,7 +106,8 @@ final class CameraManager: NSObject, ObservableObject {
         let hasUltraWide = lenses.contains(.builtInUltraWideCamera)
         wideBase = hasUltraWide ? (switchOvers.first ?? 2) : 1
 
-        var presets: [CGFloat] = hasUltraWide ? [0.5, 1, 2] : [1, 2]
+        // 1.5x and 2x crop the main sensor (still sharp on 12–48 MP sensors); 0.5x and 3x/5x switch lenses.
+        var presets: [CGFloat] = hasUltraWide ? [0.5, 1, 1.5, 2] : [1, 1.5, 2]
         if lenses.contains(.builtInTelephotoCamera), let teleFactor = switchOvers.last {
             let tele = (teleFactor / wideBase).rounded()
             if tele > 2 { presets.append(tele) }
@@ -169,7 +170,7 @@ final class CameraManager: NSObject, ObservableObject {
     private var simTime: Double = 0
 
     private func startSimulatedFeed() {
-        zoomPresets = [0.5, 1, 2, 3]
+        zoomPresets = [0.5, 1, 1.5, 2, 3]
         simTimer?.invalidate()
         simTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             guard let self else { return }

@@ -7,10 +7,11 @@ struct ContentView: View {
     @StateObject private var vm = DirectorViewModel()
     @ObservedObject private var spend = Spend.shared
     @ObservedObject private var server = ServerStatus.shared
-    @State private var pickedItem: PhotosPickerItem?
 
-    @State private var showDebug = false
     @State private var showSettings = false
+    @AppStorage("liveCues") private var liveCues = true          // real-time suggestions on/off
+    @AppStorage("showDebug") private var showDebug = false        // Vision boxes (Settings)
+    @AppStorage("autoGenerate") private var autoGenerate = true   // start previews at the shutter (Settings)
 
     static let accent = Color(red: 1.0, green: 0.83, blue: 0.3)
     private var accent: Color { Self.accent }
@@ -44,8 +45,9 @@ struct ContentView: View {
 
             VStack(spacing: 10) {
                 topBar
-                CuePill(cue: coach.cue, accent: accent) { zoom in camera.setZoom(zoom) }
-                ShootTypeChip(type: coach.shootType, isOverride: coach.typeOverride != nil) { coach.setTypeOverride($0) }
+                if liveCues {
+                    CuePill(cue: coach.cue, accent: accent) { zoom in camera.setZoom(zoom) }
+                }
                 if !vm.status.isEmpty {
                     Text(vm.status)
                         .font(.caption)
@@ -64,13 +66,15 @@ struct ContentView: View {
             }
         }
         .animation(.easeInOut(duration: 0.25), value: vm.selectedID)
-        .animation(.spring(duration: 0.35), value: vm.showGeneratePrompt)
         .animation(.spring(duration: 0.35), value: coach.cue)
         .animation(.spring(duration: 0.3), value: vm.cardsCollapsed)
+        .animation(.spring(duration: 0.3), value: liveCues)
         .onAppear {
             camera.start()
             coach.start(camera: camera)
+            coach.cuesEnabled = liveCues
         }
+        .onChange(of: liveCues) { coach.cuesEnabled = liveCues }
         .onChange(of: vm.selectedID) {
             coach.setTarget(vm.selectedCard?.tip, ghost: vm.ghostImage)
         }
@@ -81,17 +85,18 @@ struct ContentView: View {
             coach.cloudPaused = vm.busy || vm.posesBusy
         }
         .fullScreenCover(item: $vm.poseDemo) { card in PoseDemoView(card: card, original: vm.lastPhoto) }
+        .fullScreenCover(isPresented: $vm.viewerOpen) {
+            PhotoViewer(vm: vm, accent: accent) { generateNow(collapsed: false) }
+        }
         .task { await server.keepChecking() }
         .sheet(isPresented: $showSettings, onDismiss: { Task { await server.refresh() } }) { SettingsSheet() }
-        .onChange(of: pickedItem) {
-            guard let item = pickedItem else { return }
-            Task {
-                if let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data) {
-                    vm.usePicked(image)
-                }
-                pickedItem = nil
-            }
-        }
+    }
+
+    /// The shoot type to plan for: the user's pick, else what the live coach detected.
+    private func generateNow(collapsed: Bool) {
+        let type = coach.typeOverride ?? coach.shootType
+        let forced = coach.typeOverride != nil
+        Task { await vm.generate(type: type, forced: forced, collapsed: collapsed) }
     }
 
     @ViewBuilder private var cameraLayer: some View {
@@ -102,35 +107,36 @@ struct ContentView: View {
         #endif
     }
 
-    // MARK: - Top bar
+    // MARK: - Top bar: settings · what we're shooting · live suggestions on/off
 
     private var topBar: some View {
-        HStack(spacing: 10) {
-            RoundIcon(systemName: "gearshape") { showSettings = true }
-            Spacer()
-            VStack(spacing: 1) {
-                HStack(spacing: 6) {
-                    (Text("Angle").bold() + Text("Director").bold().foregroundColor(accent)).font(.subheadline)
-                    ServerBadge(state: server.state)
+        VStack(spacing: 4) {
+            HStack(spacing: 8) {
+                RoundIcon(systemName: "gearshape", size: 40) { showSettings = true }
+                Spacer(minLength: 0)
+                ShootTypeSelector(detected: coach.shootType, selected: coach.typeOverride) { coach.setTypeOverride($0) }
+                Spacer(minLength: 0)
+                Button {
+                    liveCues.toggle()
+                } label: {
+                    Image(systemName: liveCues ? "text.bubble.fill" : "text.bubble")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(liveCues ? accent : .white.opacity(0.7))
+                        .frame(width: 40, height: 40)
+                        .glassCircle()
                 }
-                Text(String(format: "$%.4f · %d calls · %@", spend.dollars, spend.calls, coach.cloudStatus))
+                .buttonStyle(.plain)
+                .accessibilityLabel(liveCues ? "Turn off live suggestions" : "Turn on live suggestions")
+            }
+            HStack(spacing: 6) {
+                ServerBadge(state: server.state)
+                Text(String(format: "$%.4f · %@", spend.dollars, liveCues ? coach.cloudStatus : "suggestions off"))
                     .font(.caption2.monospacedDigit())
                     .lineLimit(1)
-                    .minimumScaleFactor(0.7)
                     .foregroundStyle(.white.opacity(0.7))
             }
-            Spacer()
-            PhotosPicker(selection: $pickedItem, matching: .images) {
-                Image(systemName: "photo.on.rectangle")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 44, height: 44)
-                    .glassCircle()
-            }
-            .accessibilityLabel("Use a photo from the library")
-            RoundIcon(systemName: showDebug ? "eye.fill" : "eye") { showDebug.toggle() }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 12)
         .padding(.top, 6)
     }
 
@@ -228,42 +234,40 @@ struct ContentView: View {
                 .padding(.horizontal, 24)
             }
 
-            if vm.showGeneratePrompt {
-                Button {
-                    Task { await vm.generate(type: coach.typeOverride ?? coach.shootType, forced: coach.typeOverride != nil) }
-                } label: {
-                    Label("Generate better angles", systemImage: "sparkles")
-                        .font(.headline)
-                        .padding(.horizontal, 20)
-                        .frame(height: 48)
-                        .background(accent, in: Capsule())
-                        .foregroundStyle(.black)
-                }
-                .transition(.scale.combined(with: .opacity))
-            }
-
             ZoomRow(presets: camera.zoomPresets, current: camera.displayZoom, accent: accent) { camera.setZoom($0) }
 
             HStack {
+                // The last photo: opens it full screen, with "Generate better angles" and before/after.
                 Button {
-                    if vm.lastPhoto != nil { vm.showGeneratePrompt.toggle() }
+                    vm.viewerOpen = true
                 } label: {
                     Group {
                         if let photo = vm.lastPhoto {
                             Image(uiImage: photo).resizable().scaledToFill()
                         } else {
-                            Color.white.opacity(0.12)
+                            Image(systemName: "photo.on.rectangle").font(.title3).foregroundStyle(.white.opacity(0.8))
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .background(Color.white.opacity(0.12))
                         }
                     }
                     .frame(width: 52, height: 52)
                     .clipShape(RoundedRectangle(cornerRadius: 10))
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(.white.opacity(0.6), lineWidth: 1))
+                    .overlay(alignment: .topTrailing) {
+                        if vm.busy { ProgressView().tint(.white).scaleEffect(0.6).padding(2) }
+                    }
                 }
+                .accessibilityLabel(vm.lastPhoto == nil ? "Choose a photo" : "Open the last photo")
 
                 Spacer()
 
                 Button {
-                    Task { await vm.shoot(camera: camera) }
+                    Task {
+                        await vm.shoot(camera: camera)
+                        // Start planning + rendering right away, hidden: by the time you open the photo,
+                        // the previews are already on their way.
+                        if autoGenerate { generateNow(collapsed: true) }
+                    }
                 } label: {
                     Circle()
                         .strokeBorder(.white, lineWidth: 4)
@@ -275,9 +279,7 @@ struct ContentView: View {
                 Spacer()
 
                 Group {
-                    if vm.busy {
-                        ProgressView().tint(.white).frame(width: 52, height: 52)
-                    } else if !vm.cards.isEmpty {
+                    if !vm.cards.isEmpty {
                         RoundIcon(systemName: "xmark", size: 52) { vm.clear() }
                     } else {
                         Color.clear.frame(width: 52, height: 52)
@@ -402,40 +404,220 @@ struct PreviewCard: View {
     }
 }
 
-// MARK: - Shoot type chip (auto-detected; tap to set it yourself)
 
-struct ShootTypeChip: View {
-    let type: ShootType?
-    let isOverride: Bool
+// MARK: - What are we shooting? (top bar; replaces the app name)
+
+struct ShootTypeSelector: View {
+    let detected: ShootType?
+    let selected: ShootType?        // nil = Auto
     let onSelect: (ShootType?) -> Void
-    // State-driven dialog: a SwiftUI Menu gets dismissed by the camera UI's constant re-renders.
-    @State private var choosing = false
 
     var body: some View {
-        Button {
-            print("[ui] shoot type chip tapped")
-            choosing = true
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: type?.icon ?? "viewfinder")
-                Text(type?.label ?? "Detecting…")
-                Text(isOverride ? "· set" : "· auto").foregroundStyle(.white.opacity(0.6))
-                Image(systemName: "chevron.down").font(.caption2)
+        HStack(spacing: 2) {
+            segment(label: "Auto", icon: "wand.and.stars", isOn: selected == nil) { onSelect(nil) }
+            ForEach(ShootType.allCases) { type in
+                // In Auto, the detected type gets a soft highlight so you can see what the app thinks.
+                segment(label: type.label, icon: type.icon, isOn: selected == type,
+                        isDetected: selected == nil && detected == type) { onSelect(type) }
             }
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 12)
-            .frame(height: 30)
-            .glassCapsule()
+        }
+        .padding(3)
+        .glassCapsule()
+    }
+
+    private func segment(label: String, icon: String, isOn: Bool, isDetected: Bool = false,
+                         action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                Image(systemName: icon).font(.caption2)
+                if isOn || isDetected { Text(label).font(.caption.weight(.semibold)).lineLimit(1) }
+            }
+            .foregroundStyle(isOn ? .black : .white)
+            .padding(.horizontal, isOn || isDetected ? 10 : 9)
+            .frame(height: 32)
+            .background {
+                if isOn { Capsule().fill(ContentView.accent) }
+                else if isDetected { Capsule().strokeBorder(ContentView.accent, lineWidth: 1.5) }
+            }
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .confirmationDialog("What are you shooting?", isPresented: $choosing, titleVisibility: .visible) {
-            Button("Auto (detect it)") { onSelect(nil) }
-            ForEach(ShootType.allCases) { t in
-                Button(t.label) { onSelect(t) }
+        .accessibilityLabel(label + (isOn ? ", selected" : isDetected ? ", detected" : ""))
+    }
+}
+
+// MARK: - Before / after: drag the divider across the picture
+
+struct BeforeAfterView: View {
+    let before: UIImage
+    let after: UIImage
+    var afterLabel = "AFTER"
+    @State private var split: CGFloat = 0.5
+
+    var body: some View {
+        GeometryReader { geo in
+            let rect = Self.fitRect(for: after.size, in: geo.size)
+            ZStack(alignment: .topLeading) {
+                Image(uiImage: after).resizable().scaledToFit()
+                    .frame(width: geo.size.width, height: geo.size.height)
+                // The original, shown left of the divider.
+                Image(uiImage: before).resizable().scaledToFit()
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .mask(alignment: .leading) {
+                        Rectangle().frame(width: rect.minX + rect.width * split)
+                    }
+                // Divider + handle
+                let x = rect.minX + rect.width * split
+                Rectangle().fill(.white).frame(width: 2, height: rect.height)
+                    .offset(x: x - 1, y: rect.minY)
+                Image(systemName: "arrow.left.and.right")
+                    .font(.caption.bold()).foregroundStyle(.black)
+                    .frame(width: 34, height: 34).background(.white, in: Circle())
+                    .offset(x: x - 17, y: rect.midY - 17)
+                label("BEFORE").offset(x: rect.minX + 10, y: rect.minY + 10)
+                label(afterLabel).frame(width: rect.width - 20, alignment: .trailing)
+                    .offset(x: rect.minX + 10, y: rect.minY + 10)
+            }
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0).onChanged { g in
+                split = min(1, max(0, (g.location.x - rect.minX) / max(rect.width, 1)))
+            })
+        }
+        .accessibilityElement()
+        .accessibilityLabel("Before and after comparison")
+    }
+
+    private func label(_ text: String) -> some View {
+        Text(text).font(.caption2.bold()).padding(.horizontal, 8).padding(.vertical, 4)
+            .background(.black.opacity(0.6), in: Capsule()).foregroundStyle(.white)
+    }
+
+    /// Where an aspect-fit image of `size` lands inside `box`.
+    static func fitRect(for size: CGSize, in box: CGSize) -> CGRect {
+        guard size.width > 0, size.height > 0 else { return CGRect(origin: .zero, size: box) }
+        let scale = min(box.width / size.width, box.height / size.height)
+        let w = size.width * scale, h = size.height * scale
+        return CGRect(x: (box.width - w) / 2, y: (box.height - h) / 2, width: w, height: h)
+    }
+}
+
+// MARK: - Photo viewer (tap the thumbnail): the shot, Generate, and before/after per preview
+
+struct PhotoViewer: View {
+    @ObservedObject var vm: DirectorViewModel
+    let accent: Color
+    let onGenerate: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var pickedItem: PhotosPickerItem?
+    @State private var compareID: UUID?   // a preview (angle or pose) shown against the original
+
+    private struct Result: Identifiable { let id: UUID; let title: String; let image: UIImage?; let isPose: Bool; let failed: Bool }
+
+    private var results: [Result] {
+        guard vm.hasPreviewsForPhoto else { return [] }
+        return vm.cards.map { Result(id: $0.id, title: $0.tip.title, image: $0.image, isPose: false, failed: $0.failed != nil) }
+            + vm.poses.filter(\.started).map { Result(id: $0.id, title: $0.pose.title, image: $0.image, isPose: true, failed: $0.failed != nil) }
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark").font(.headline).frame(width: 40, height: 40).glassCircle()
+                }
+                Spacer()
+                PhotosPicker(selection: $pickedItem, matching: .images) {
+                    Label("Library", systemImage: "photo.on.rectangle").font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 14).frame(height: 40).glassCapsule()
+                }
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 16)
+
+            // The photo, or a preview against it.
+            Group {
+                if let photo = vm.lastPhoto {
+                    if let id = compareID, let item = results.first(where: { $0.id == id }), let image = item.image {
+                        BeforeAfterView(before: photo, after: image, afterLabel: item.title.uppercased())
+                    } else {
+                        Image(uiImage: photo).resizable().scaledToFit()
+                    }
+                } else {
+                    VStack(spacing: 10) {
+                        Image(systemName: "camera").font(.largeTitle)
+                        Text("Take a photo, or pick one from the library.").foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if vm.lastPhoto != nil { bottom }
+        }
+        .foregroundStyle(.white)
+        .background(Color.black.ignoresSafeArea())
+        .onChange(of: pickedItem) {
+            guard let item = pickedItem else { return }
+            Task {
+                if let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data) {
+                    compareID = nil
+                    vm.usePicked(image)
+                }
+                pickedItem = nil
             }
         }
-        .accessibilityLabel("Shoot type: \(type?.label ?? "detecting"). Tap to change")
+    }
+
+    @ViewBuilder private var bottom: some View {
+        if !vm.hasPreviewsForPhoto {
+            Button(action: onGenerate) {
+                Label("Generate better angles", systemImage: "sparkles")
+                    .font(.headline).padding(.horizontal, 22).frame(height: 50)
+                    .background(accent, in: Capsule()).foregroundStyle(.black)
+            }
+            .padding(.bottom, 12)
+        } else {
+            VStack(spacing: 8) {
+                HStack {
+                    Text(compareID == nil ? "Tap a preview to compare it with your photo" : "Drag across the picture to compare")
+                        .font(.caption).foregroundStyle(.white.opacity(0.75))
+                    Spacer()
+                    if vm.busy || vm.posesBusy { ProgressView().tint(.white).scaleEffect(0.8) }
+                    if !vm.poses.isEmpty, vm.poses.contains(where: { !$0.started }) {
+                        Button {
+                            Task { await vm.showPoses() }
+                        } label: {
+                            Label("Poses", systemImage: "figure.stand").font(.caption.bold())
+                                .padding(.horizontal, 10).frame(height: 30).background(accent, in: Capsule()).foregroundStyle(.black)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(results) { item in
+                            PreviewCard(title: (item.isPose ? "Pose · " : "") + item.title, image: item.image, ms: nil,
+                                        failed: item.failed, isSelected: compareID == item.id, accent: accent)
+                                .scaleEffect(0.8).frame(width: 106, height: 141)
+                                .onTapGesture { if item.image != nil { compareID = (compareID == item.id ? nil : item.id) } }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+                if let id = compareID, let card = vm.cards.first(where: { $0.id == id }), card.image != nil {
+                    Button {
+                        if vm.selectedID != id { vm.toggle(card) }
+                        vm.tab = .angles          // show the chosen angle on the camera screen
+                        vm.cardsCollapsed = false
+                        dismiss()
+                    } label: {
+                        Label("Match this angle", systemImage: "camera.viewfinder")
+                            .font(.headline).padding(.horizontal, 20).frame(height: 46)
+                            .background(accent, in: Capsule()).foregroundStyle(.black)
+                    }
+                }
+            }
+            .padding(.bottom, 8)
+        }
     }
 }
 
@@ -445,30 +627,32 @@ struct PoseDemoView: View {
     let card: DirectorViewModel.PoseCard
     let original: UIImage?
     @Environment(\.dismiss) private var dismiss
-    @State private var showOriginal = false
+    @State private var comparing = false
 
     var body: some View {
         VStack(spacing: 0) {
             // The picture gets all the room above the text, so nothing covers the person.
             Group {
-                if let image = showOriginal ? original : card.image {
+                if comparing, let original, let pose = card.image {
+                    BeforeAfterView(before: original, after: pose, afterLabel: "POSE")
+                } else if let image = card.image {
                     Image(uiImage: image).resizable().scaledToFit()
+                        .overlay(alignment: .topLeading) {
+                            Text("SHOW THIS TO YOUR SUBJECT")
+                                .font(.caption.bold()).padding(.horizontal, 10).padding(.vertical, 5)
+                                .background(.black.opacity(0.6), in: Capsule()).padding(12)
+                        }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .overlay(alignment: .topLeading) {
-                Text(showOriginal ? "BEFORE" : "SHOW THIS TO YOUR SUBJECT")
-                    .font(.caption.bold()).padding(.horizontal, 10).padding(.vertical, 5)
-                    .background(.black.opacity(0.6), in: Capsule()).padding(12)
-            }
             VStack(spacing: 10) {
                 Text(card.pose.title).font(.largeTitle.bold())
                 Text(card.pose.prompt).font(.body).multilineTextAlignment(.center).foregroundStyle(.white.opacity(0.85))
                 HStack(spacing: 12) {
                     Button {
-                        showOriginal.toggle()
+                        comparing.toggle()
                     } label: {
-                        Label(showOriginal ? "Show pose" : "Before", systemImage: "arrow.left.arrow.right")
+                        Label(comparing ? "Pose only" : "Compare", systemImage: comparing ? "figure.stand" : "rectangle.split.2x1")
                             .padding(.horizontal, 16).frame(height: 44).glassCapsule()
                     }
                     Button {
@@ -478,7 +662,6 @@ struct PoseDemoView: View {
                             .background(ContentView.accent, in: Capsule()).foregroundStyle(.black)
                     }
                 }
-                .foregroundStyle(.white)
             }
             .padding(20)
             .frame(maxWidth: .infinity)
@@ -492,6 +675,11 @@ struct PoseDemoView: View {
 // MARK: - Small pieces
 
 struct ZoomRow: View {
+    static func label(_ zoom: CGFloat) -> String {
+        if zoom < 1 { return String(format: ".%d", Int((zoom * 10).rounded())) }
+        return zoom == zoom.rounded() ? "\(Int(zoom))" : String(format: "%.1f", zoom)
+    }
+
     let presets: [CGFloat]
     let current: CGFloat
     let accent: Color
@@ -504,7 +692,7 @@ struct ZoomRow: View {
                 Button {
                     onSelect(zoom)
                 } label: {
-                    Text(zoom < 1 ? ".5" : "\(Int(zoom))" + (selected ? "x" : ""))
+                    Text(Self.label(zoom) + (selected ? "x" : ""))
                         .font(.caption.bold().monospacedDigit())
                         .foregroundStyle(selected ? accent : .white)
                         .frame(width: 38, height: 38)
@@ -616,6 +804,8 @@ struct SettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var url = UserDefaults.standard.string(forKey: "serverURL") ?? ""
     @ObservedObject private var server = ServerStatus.shared
+    @AppStorage("autoGenerate") private var autoGenerate = true
+    @AppStorage("showDebug") private var showDebug = false
 
     private var statusText: String {
         switch server.state {
@@ -648,6 +838,12 @@ struct SettingsSheet: View {
                         LabeledContent("Previews", value: m.preview ?? "-")
                     }
                     Button("Check again") { Task { await server.refresh() } }
+                }
+                Section {
+                    Toggle("Start previews at the shutter", isOn: $autoGenerate)
+                    Toggle("Show what Vision sees", isOn: $showDebug)
+                } footer: {
+                    Text("Starting at the shutter makes previews appear much sooner; it costs about $0.035 per photo even if you don't open them.")
                 }
                 Section("Session") {
                     LabeledContent("Session id", value: String(API.sessionID.prefix(8)))
