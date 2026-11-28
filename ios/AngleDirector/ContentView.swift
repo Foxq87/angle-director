@@ -74,6 +74,8 @@ struct ContentView: View {
         .animation(.easeInOut(duration: 0.25), value: vm.selectedID)
         .animation(.spring(duration: 0.35), value: coach.cue)
         .animation(.spring(duration: 0.3), value: vm.cardsCollapsed)
+        .animation(.spring(duration: 0.3), value: vm.storiesCollapsed)
+        .animation(.spring(duration: 0.3), value: vm.storyBusy)
         .animation(.spring(duration: 0.3), value: liveCues)
         .onAppear {
             camera.start()
@@ -92,8 +94,10 @@ struct ContentView: View {
         }
         .fullScreenCover(item: $vm.poseDemo) { card in PoseDemoView(card: card, original: vm.lastPhoto) }
         .fullScreenCover(isPresented: $vm.viewerOpen) {
+            // Starting a generation takes you back to the camera; it runs in the tray above the shutter.
             PhotoViewer(vm: vm, accent: accent, mode: mode,
-                        onGenerate: { generateNow(collapsed: false) }, onMakeStory: { makeStoryNow() })
+                        onGenerate: { vm.viewerOpen = false; generateNow(collapsed: false) },
+                        onMakeStory: { vm.viewerOpen = false; makeStoryNow() })
         }
         .fullScreenCover(isPresented: $showLibrary, onDismiss: {
             if openViewerAfterLibrary {
@@ -217,6 +221,63 @@ struct ContentView: View {
         .padding(.horizontal, 20)
     }
 
+    /// Video mode: the story being rendered and the ones made this session, above the shutter. Collapsible.
+    @ViewBuilder private var storiesTray: some View {
+        let clips = Array(vm.stories.reversed())
+        if vm.storyBusy || !clips.isEmpty {
+            if vm.storiesCollapsed {
+                Button {
+                    vm.storiesCollapsed = false
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "chevron.up")
+                        Text(vm.storyBusy ? "Story · rendering…" : "Stories · \(clips.count) ready")
+                        if vm.storyBusy { ProgressView().tint(.white).scaleEffect(0.7) }
+                    }
+                    .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                    .padding(.horizontal, 16).frame(height: 38).glassCapsule()
+                }
+                .accessibilityLabel("Show stories")
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else {
+                VStack(spacing: 8) {
+                    HStack(spacing: 10) {
+                        Text("Stories").font(.subheadline.bold())
+                        if vm.storyBusy {
+                            ProgressView().tint(.white).scaleEffect(0.8)
+                            Text(vm.storyStatus).font(.caption).foregroundStyle(.white.opacity(0.8)).lineLimit(1)
+                        }
+                        Spacer()
+                        Button {
+                            vm.storiesCollapsed = true
+                        } label: {
+                            Image(systemName: "chevron.down").font(.subheadline.bold()).foregroundStyle(.white)
+                                .frame(width: 36, height: 36).glassCircle()
+                        }
+                        .accessibilityLabel("Hide stories")
+                    }
+                    .padding(.horizontal, 16)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            if vm.storyBusy {
+                                StoryTile(poster: vm.storyPoster, label: nil, rendering: true)
+                            }
+                            ForEach(clips) { clip in
+                                Button { vm.storyPlayer = clip } label: {
+                                    StoryTile(poster: clip.poster, label: clip.moveLabel, rendering: false)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Play story: \(clip.title)")
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                    }
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+    }
+
     // MARK: - Preview cards: tabs, hide/show
 
     private var cardsHeader: some View {
@@ -236,13 +297,6 @@ struct ContentView: View {
             }
             if vm.busy || vm.posesBusy { ProgressView().tint(.white).scaleEffect(0.8) }
             Spacer()
-            Button {
-                vm.clear()
-            } label: {
-                Image(systemName: "xmark").font(.subheadline.bold()).foregroundStyle(.white)
-                    .frame(width: 36, height: 36).glassCircle()
-            }
-            .accessibilityLabel("Close previews")
             Button {
                 vm.cardsCollapsed = true
             } label: {
@@ -276,7 +330,9 @@ struct ContentView: View {
 
     private var bottomPanel: some View {
         VStack(spacing: 12) {
-            if !vm.cards.isEmpty {
+            if mode == .video {
+                storiesTray
+            } else if !vm.cards.isEmpty {
                 if vm.cardsCollapsed {
                     collapsedCardsBar.transition(.move(edge: .bottom).combined(with: .opacity))
                 } else {
@@ -318,7 +374,7 @@ struct ContentView: View {
                 .padding(.horizontal, 24)
             }
 
-            if mode == .video, vm.lastPhoto != nil, vm.showStoryPrompt || vm.storyBusy || !vm.storyStatus.isEmpty {
+            if mode == .video, vm.lastPhoto != nil, !vm.storyBusy, vm.showStoryPrompt || !vm.storyStatus.isEmpty {
                 storyButton.transition(.scale.combined(with: .opacity))
             }
 
@@ -344,7 +400,7 @@ struct ContentView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10))
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(.white.opacity(0.6), lineWidth: 1))
                     .overlay(alignment: .topTrailing) {
-                        if vm.busy { ProgressView().tint(.white).scaleEffect(0.6).padding(2) }
+                        if vm.busy || vm.storyBusy { ProgressView().tint(.white).scaleEffect(0.6).padding(2) }
                     }
                 }
                 .accessibilityLabel(vm.lastPhoto == nil ? "Choose a photo" : "Open the last photo")
@@ -387,6 +443,39 @@ struct ContentView: View {
         .padding(.top, 24)
         .padding(.bottom, 8)
         .background(LinearGradient(colors: [.clear, .black.opacity(0.7)], startPoint: .top, endPoint: .center).ignoresSafeArea())
+    }
+}
+
+/// A 9:16 story thumbnail in the camera tray: a play badge when ready, a spinner while it renders.
+struct StoryTile: View {
+    let poster: UIImage?
+    let label: String?
+    let rendering: Bool
+
+    var body: some View {
+        ZStack {
+            if let poster {
+                Image(uiImage: poster).resizable().scaledToFill()
+            } else {
+                Color.white.opacity(0.1)
+            }
+            if rendering {
+                Color.black.opacity(0.45)
+                ProgressView().tint(.white)
+            } else {
+                Image(systemName: "play.circle.fill").font(.title).foregroundStyle(.white).shadow(radius: 3)
+            }
+        }
+        .frame(width: 76, height: 135)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(.white.opacity(0.7), lineWidth: 1))
+        .overlay(alignment: .bottom) {
+            if let label {
+            Text(label).font(.caption2.bold()).foregroundStyle(.white).lineLimit(1)
+                .padding(.horizontal, 6).padding(.vertical, 3)
+                .background(.black.opacity(0.6), in: Capsule()).padding(5)
+            }
+        }
     }
 }
 

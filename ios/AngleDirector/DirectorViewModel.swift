@@ -40,6 +40,8 @@ final class DirectorViewModel: ObservableObject {
     @Published var storyStatus = ""
     @Published var storyPlayer: StoryClip?
     @Published var showStoryPrompt = false // "Make a 5 s story" after a shot in Video mode
+    @Published var storiesCollapsed = false // the stories tray on the camera screen can be tucked away
+    @Published var storyPoster: UIImage?    // 9:16 frame of the story being rendered (its placeholder card)
     @Published private(set) var photoID = UUID()          // changes with every new photo
     @Published private(set) var generatedFor: UUID?       // the photo the current previews belong to
     private var recentTitles: [String] = []               // sent as "avoid" so repeated generates differ
@@ -293,11 +295,13 @@ final class DirectorViewModel: ObservableObject {
         guard let photo = lastPhoto, !storyBusy else { return }
         showStoryPrompt = false
         storyBusy = true
-        defer { storyBusy = false }
+        storiesCollapsed = false
+        defer { storyBusy = false; storyPoster = nil }
         let item = photoID
         LibraryStore.shared.begin(id: item, photo: photo, type: type)
         storyStatus = "Framing for 9:16…"
         let frame = await Task.detached(priority: .userInitiated) { StoryFrame.make(from: photo) }.value
+        storyPoster = frame
         guard let uri = frame.jpegDataURI(maxSide: 1280, quality: 0.85) else {
             storyStatus = "Could not prepare the photo"
             return
@@ -322,7 +326,10 @@ final class DirectorViewModel: ObservableObject {
             let clip = StoryClip(id: id, photoID: item, title: plan.title, move: plan.move, poster: frame, videoURL: video)
             stories.append(clip)
             storyStatus = ""
-            storyPlayer = clip // ready to share
+            // It waits in the tray on the camera screen (no full-screen pop-up while you're shooting).
+            storiesCollapsed = false
+            status = "Story ready · tap it to play and share"
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
         } catch {
             storyStatus = "Story failed: \(Self.describe(error)) · tap to try again"
             showStoryPrompt = photoID == item
