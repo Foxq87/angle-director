@@ -243,6 +243,12 @@ enum SyntheticScene {
         return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
             let c = ctx.cgContext
             let w = size.width, h = size.height
+            // Zoom the whole scene around its center, like a real lens (so ghost matching can be tested here).
+            UIColor(red: 0.35, green: 0.45, blue: 0.75, alpha: 1).setFill()
+            c.fill(CGRect(origin: .zero, size: size))
+            c.translateBy(x: w / 2, y: h / 2)
+            c.scaleBy(x: zoom, y: zoom)
+            c.translateBy(x: -w / 2, y: -h / 2)
             // Sky and ground
             let sky = CGGradient(colorsSpace: nil,
                                  colors: [UIColor(red: 0.98, green: 0.62, blue: 0.38, alpha: 1).cgColor,
@@ -255,7 +261,7 @@ enum SyntheticScene {
             c.fillEllipse(in: CGRect(x: w * 0.68, y: h * 0.4, width: 90, height: 90))
 
             // A small "person" that drifts left and right
-            let s = 0.6 * zoom
+            let s: CGFloat = 0.6
             let cx = w * (0.5 + 0.22 * sin(time * 0.35))
             let bodyH = 220 * s, bodyW = 90 * s, head = 64 * s
             let feetY = h * 0.78

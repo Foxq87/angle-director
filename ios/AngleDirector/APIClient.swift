@@ -7,29 +7,50 @@ enum API {
     /// One id per app launch, so the server can keep a running cost per demo session.
     static let sessionID = UUID().uuidString
 
-    /// Runtime override (gear button) > Info.plist `API_BASE_URL` > localhost.
-    static var baseURL: URL {
-        if let saved = UserDefaults.standard.string(forKey: "serverURL"), !saved.isEmpty, let url = URL(string: saved) {
-            return url
+    /// Servers to try, in order: the gear-button override, the Mac's server baked in at build time
+    /// (tunnel or LAN), then the always-on cloud server. ServerStatus picks the first one that answers.
+    static var candidates: [URL] {
+        let saved = UserDefaults.standard.string(forKey: "serverURL")
+        let local = Bundle.main.object(forInfoDictionaryKey: "API_BASE_URL") as? String
+        let cloud = Bundle.main.object(forInfoDictionaryKey: "API_CLOUD_URL") as? String
+        var seen = Set<String>()
+        return [saved, local, cloud].compactMap { raw -> URL? in
+            guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), raw.hasPrefix("http"),
+                  !raw.contains("$("), seen.insert(raw).inserted else { return nil }
+            return URL(string: raw)
         }
-        if let plist = Bundle.main.object(forInfoDictionaryKey: "API_BASE_URL") as? String, let url = URL(string: plist) {
-            return url
-        }
-        return URL(string: "http://localhost:3000")!
     }
+
+    /// The server that answered the last health check (set by ServerStatus).
+    nonisolated(unsafe) static var activeURL: URL?
+
+    static var baseURL: URL {
+        activeURL ?? candidates.first ?? URL(string: "http://localhost:3000")!
+    }
+
+    /// Shared secret the server checks (x-app-token), so a public server URL can't spend our fal credits.
+    static let appToken = (Bundle.main.object(forInfoDictionaryKey: "APP_TOKEN") as? String) ?? ""
 
     static func post<T: Decodable>(_ path: String, body: some Encodable, timeout: TimeInterval = 120) async throws -> T {
         var request = URLRequest(url: baseURL.appendingPathComponent(path))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue(sessionID, forHTTPHeaderField: "x-session-id")
+        if !appToken.isEmpty { request.setValue(appToken, forHTTPHeaderField: "x-app-token") }
         request.timeoutInterval = timeout
 
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
         request.httpBody = try encoder.encode(body)
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let data: Data, response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch let error as URLError {
+            // Server unreachable: re-run the health check now so we fail over instead of waiting 20 s.
+            Task { @MainActor in ServerStatus.shared.checkSoon() }
+            throw error
+        }
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             let message = (try? JSONDecoder().decode(ServerError.self, from: data))?.error
             throw APIError.message(message ?? "Server error \(http.statusCode)")
@@ -91,7 +112,11 @@ struct Tip: Codable, Identifiable, Equatable {
     }
 }
 
-struct DirectRequest: Encodable { let image: String }
+struct DirectRequest: Encodable {
+    let image: String
+    var count = 3
+    var taken: [Tip] = [] // angles already rendering, so the planner picks different ones
+}
 struct DirectResponse: Decodable {
     let tips: [Tip]
     let imageUrl: String?
@@ -108,8 +133,9 @@ struct PreviewResponse: Decodable {
 
 struct LiveRequest: Encodable { let image: String; let target: Tip? }
 struct LiveResponse: Decodable {
-    let cue: String
-    let kind: String
+    let cue: String?
+    let kind: String?
+    let skipped: Bool? // server gave the fal slots to previews; keep showing on-device cues
     let zoom: Double?
     let ms: Double?
     let cost: Double?
@@ -149,5 +175,65 @@ enum FrameEncoder {
                 options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): quality])
         else { return nil }
         return "data:image/jpeg;base64," + data.base64EncodedString()
+    }
+}
+
+// MARK: - Server health (LIVE vs MOCK badge)
+
+struct HealthResponse: Decodable {
+    struct Models: Decodable { let live: String?; let director: String?; let preview: String? }
+    let ok: Bool
+    let mock: Bool
+    let models: Models?
+}
+
+@MainActor
+final class ServerStatus: ObservableObject {
+    enum State: Equatable { case checking, live, mock, offline(String) }
+    static let shared = ServerStatus()
+    @Published private(set) var state: State = .checking
+    @Published private(set) var models: HealthResponse.Models?
+    @Published private(set) var activeHost = ""
+    private var wakeEarly = false
+
+    /// Re-checks every 3 s while offline, every 15 s while online, and right away after a failed request.
+    func keepChecking() async {
+        while !Task.isCancelled {
+            await refresh()
+            let wait: Double = { if case .offline = state { return 3 } else { return 15 } }()
+            var waited = 0.0
+            while waited < wait, !wakeEarly, !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                waited += 0.25
+            }
+            wakeEarly = false
+        }
+    }
+
+    func checkSoon() { wakeEarly = true }
+
+    /// Tries the servers in order and switches to the first one that answers: the Mac's server when it's
+    /// up, the cloud server when the Mac sleeps or its tunnel changed.
+    func refresh() async {
+        var lastError = "no server configured"
+        for url in API.candidates {
+            var request = URLRequest(url: url.appendingPathComponent("api/health"))
+            request.timeoutInterval = 4
+            request.cachePolicy = .reloadIgnoringLocalCacheData // never trust a cached "I'm alive"
+            do {
+                let (data, _) = try await URLSession.shared.data(for: request)
+                let health = try JSONDecoder().decode(HealthResponse.self, from: data)
+                if API.activeURL != url { print("[server] using \(url.absoluteString)") }
+                API.activeURL = url
+                activeHost = url.host ?? url.absoluteString
+                models = health.models
+                state = health.mock ? .mock : .live
+                return
+            } catch {
+                lastError = "\(url.host ?? "?"): \(error.localizedDescription)"
+                print("[server] \(url.absoluteString) unreachable: \(error.localizedDescription)")
+            }
+        }
+        state = .offline(lastError)
     }
 }

@@ -8,7 +8,15 @@ if (!file) {
   process.exit(1);
 }
 const image = "data:image/jpeg;base64," + readFileSync(file).toString("base64");
-const headers = { "content-type": "application/json", "x-session-id": "smoke-" + Date.now() };
+const envToken = (() => {
+  try {
+    return readFileSync(".env", "utf8").match(/^APP_TOKEN=(.*)$/m)?.[1]?.trim();
+  } catch {
+    return undefined;
+  }
+})();
+const token = process.env.APP_TOKEN || envToken || "";
+const headers = { "content-type": "application/json", "x-session-id": "smoke-" + Date.now(), "x-app-token": token };
 
 async function post(path, body) {
   const t0 = Date.now();

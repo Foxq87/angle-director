@@ -1,0 +1,17 @@
+# Render Blueprint: New → Blueprint → pick this repo. Gives the server a fixed https URL that never sleeps
+# with the Mac. Then paste that URL into API_CLOUD_URL in ios/project.yml and rebuild the app.
+services:
+  - type: web
+    name: angle-director
+    runtime: node
+    plan: starter # the free plan sleeps after 15 min idle (~1 min to wake up): too slow for a live demo
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: FAL_KEY
+        sync: false # paste in the Render dashboard; never commit it
+      - key: APP_TOKEN
+        sync: false # same value as APP_TOKEN in your local .env and ios/.app-token
+      - key: NODE_VERSION
+        value: "20"

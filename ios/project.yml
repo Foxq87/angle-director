@@ -32,10 +32,40 @@ targets:
           NSAllowsLocalNetworking: true
         # Default server. Override at runtime in the app (gear button) with your https tunnel URL.
         API_BASE_URL: $(API_BASE_URL)
+        # Always-on server (Render/Railway). The app falls back to it when the Mac's server is unreachable.
+        API_CLOUD_URL: $(API_CLOUD_URL)
+        APP_TOKEN: ""
+    postBuildScripts:
+      - name: Point the app at this Mac's server
+        basedOnDependencyAnalysis: false
+        script: |
+          PLIST="${TARGET_BUILD_DIR}/${INFOPLIST_PATH}"
+          # App token (gitignored file, same value as APP_TOKEN in the server's .env / cloud settings).
+          if [ -f "${PROJECT_DIR}/.app-token" ]; then
+            /usr/libexec/PlistBuddy -c "Set :APP_TOKEN $(cat "${PROJECT_DIR}/.app-token")" "$PLIST"
+            echo "note: APP_TOKEN set"
+          fi
+          # On an iPhone "localhost" is the phone itself, so device builds get a reachable server URL:
+          # the tunnel URL saved by scripts/demo.sh, else this Mac's LAN address. Simulator keeps localhost.
+          [ "${PLATFORM_NAME}" = "iphoneos" ] || exit 0
+          URL=""
+          [ -f "${PROJECT_DIR}/.server-url" ] && URL=$(cat "${PROJECT_DIR}/.server-url")
+          if [ -z "$URL" ]; then
+            IP=$(ipconfig getifaddr en0 || ipconfig getifaddr en1 || true)
+            [ -n "$IP" ] && URL="http://$IP:3000"
+          fi
+          if [ -n "$URL" ]; then
+            /usr/libexec/PlistBuddy -c "Set :API_BASE_URL $URL" "$PLIST"
+            echo "note: API_BASE_URL -> $URL"
+          else
+            echo "warning: no server URL found; run scripts/demo.sh first"
+          fi
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.angledirector.app # change to something unique for your Apple ID
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        PRODUCT_BUNDLE_IDENTIFIER: com.foxq87.angledirector # change if it clashes with your Apple ID
         TARGETED_DEVICE_FAMILY: "1"
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: "" # set your team, or pick it in Signing & Capabilities
         API_BASE_URL: http:/$()/localhost:3000
+        API_CLOUD_URL: "" # paste your Render/Railway URL here once deployed, e.g. https:/$()/angle-director.onrender.com

@@ -6,3 +6,7 @@ ios/build/
 ios/AngleDirector.xcodeproj/xcuserdata/
 ios/AngleDirector.xcodeproj/project.xcworkspace/xcuserdata/
 *.xcuserstate
+!.env.example
+logs/
+ios/.server-url
+ios/.app-token

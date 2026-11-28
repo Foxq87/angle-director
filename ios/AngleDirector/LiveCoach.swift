@@ -71,7 +71,13 @@ final class LiveCoach: ObservableObject {
     private var forceCloud = false
 
     private(set) var target: Tip?
-    private var ghostPrint: VNFeaturePrintObservation?
+    /// True while previews render: the fal account only runs 2 requests at once, so cloud cues step aside.
+    var cloudPaused = false {
+        didSet { if cloudPaused { cloudStatus = "cloud: paused" } }
+    }
+    private var matcher: GhostMatcher?
+    private var matchCue: Cue?
+    private var matchBigMiss = false
     private var matchInFlight = false
     private var lastMatch = Date.distantPast
 
@@ -104,11 +110,12 @@ final class LiveCoach: ObservableObject {
         forceCloud = true
         cloudCue = nil
         matchScore = nil
-        ghostPrint = nil
-        guard tip != nil, let cg = ghost?.cgImage else { return }
+        matcher = nil
+        matchCue = nil
+        guard let tip, let ghost else { return }
         Task.detached(priority: .userInitiated) {
-            let print = Self.featurePrint(VNImageRequestHandler(cgImage: cg, orientation: .up))
-            await MainActor.run { self.ghostPrint = print }
+            let built = GhostMatcher(tip: tip, ghost: ghost)
+            await MainActor.run { if self.target == tip { self.matcher = built } }
         }
     }
 
@@ -158,24 +165,34 @@ final class LiveCoach: ObservableObject {
             return Cue(text: "Level the horizon", kind: .level, urgent: true)
         }
 
-        // 2) Target-aware camera pitch (low angle = look up a bit, high angle = look down).
+        // 2) Matching the ghost: celebrate a match, and big misses (way too far, subject off to one side) first.
+        if target != nil, let score = matchScore {
+            if score >= matchThreshold { return Cue(text: "Matched! Take the shot", kind: .ok) }
+            if matchBigMiss, let c = matchCue { return c }
+        }
+
+        // 2b) Target-aware camera pitch (low angle = look up a bit, high angle = look down).
         if motion.available, let target {
-            let v = target.verticalAngle
-            let want = v < 0 ? -v * 0.5 : -v * 0.85
-            let diff = want - motion.elevation
+            let diff = GhostMatcher.wantedElevation(for: target) - motion.elevation
             if diff > 15 { return Cue(text: "Tilt up slightly", kind: .tilt) }
             if diff < -15 { return Cue(text: "Tilt down slightly", kind: .tilt) }
         }
 
         // 3) Creative cue from the cloud, while fresh.
         // A cloud cue stays valid for a few seconds, or longer while the scene has not changed.
-        if let cloud = cloudCue, cloud.kind != .ok {
+        // While matching a ghost, the on-device matcher measures distance/position/tilt against the real target,
+        // so it outranks the cloud for those; the cloud still wins for height, which the matcher can't see.
+        let matcherSpeaks = target != nil && matchCue != nil
+        if let cloud = cloudCue, cloud.kind != .ok, !matcherSpeaks || cloud.kind == .height {
             let age = now.timeIntervalSince(cloudAt)
             let unchanged = lastCloudSignature.map {
                 SceneGeometry.difference($0, geometry.signature) <= sceneChangeThreshold
             } ?? false
             if age < cloudFreshFor || (unchanged && age < 15) { return cloud }
         }
+
+        // 3b) Smaller ghost-matching fixes.
+        if target != nil, let c = matchCue { return c }
 
         // 4) Mild tilt (or Vision's horizon when there is no motion data, e.g. Simulator).
         if motion.available, upright, abs(motion.roll) > 3.5 {
@@ -227,7 +244,8 @@ final class LiveCoach: ObservableObject {
     // MARK: - Cloud cue
 
     private func maybeAskCloud(now: Date) {
-        guard !cloudInFlight,
+        guard !cloudPaused,
+              !cloudInFlight,
               now >= cloudBackoffUntil,
               now.timeIntervalSince(lastCloudSent) >= cloudInterval,
               let buffer = camera?.latestPixelBuffer()
@@ -256,7 +274,8 @@ final class LiveCoach: ObservableObject {
             } catch {
                 await MainActor.run {
                     self.cloudInFlight = false
-                    self.cloudBackoffUntil = Date().addingTimeInterval(8)
+                    self.cloudBackoffUntil = Date().addingTimeInterval(5)
+                    self.lastCloudSignature = nil // retry after the back-off even if the scene is unchanged
                     self.cloudStatus = "cloud: offline"
                 }
             }
@@ -265,41 +284,47 @@ final class LiveCoach: ObservableObject {
 
     private func receiveCloud(_ response: LiveResponse, seconds: TimeInterval) {
         cloudInFlight = false
+        guard response.skipped != true, let text = response.cue else {
+            cloudStatus = "cloud: busy"
+            lastCloudSignature = nil // ask again next interval
+            return
+        }
         Spend.shared.add(response.cost)
         cloudStatus = String(format: "cloud: %.1fs", seconds)
-        let kind = Cue.Kind(rawValue: response.kind) ?? .ok
-        cloudCue = Cue(text: response.cue, kind: kind, zoom: response.zoom.map { CGFloat($0) }, source: .cloud)
+        let kind = Cue.Kind(rawValue: response.kind ?? "ok") ?? .ok
+        cloudCue = Cue(text: text, kind: kind, zoom: response.zoom.map { CGFloat($0) }, source: .cloud)
         cloudAt = Date()
-        print("[coach] cloud cue: \(response.cue) [\(response.kind)] in \(String(format: "%.2f", seconds))s")
+        print("[coach] cloud cue: \(text) [\(kind.rawValue)] in \(String(format: "%.2f", seconds))s")
     }
 
-    // MARK: - Ghost match (on-device, experimental)
+    // MARK: - Ghost match (on-device, ~4 Hz; see GhostMatcher)
+
+    private let matchThreshold = 0.75
+    private var loggedMatch: Double?
 
     private func maybeMatchGhost(now: Date) {
-        guard let ghostPrint, !matchInFlight, now.timeIntervalSince(lastMatch) > 0.5,
+        guard let matcher, !matchInFlight, now.timeIntervalSince(lastMatch) > 0.25,
               let buffer = camera?.latestPixelBuffer() else { return }
         matchInFlight = true
         lastMatch = now
+        let subject = geometry.subjectKind == .none ? nil : geometry.subject
+        let elevation: Double? = motion.available ? motion.elevation : nil
         Task.detached(priority: .utility) {
-            var score: Double?
-            if let live = Self.featurePrint(VNImageRequestHandler(cvPixelBuffer: buffer, orientation: .up)) {
-                var distance: Float = 0
-                if (try? ghostPrint.computeDistance(&distance, to: live)) != nil {
-                    // Rough mapping; calibrate on device (identical frames ~0, unrelated scenes ~1.2+).
-                    score = Double(max(0, min(1, 1 - distance / 1.2)))
-                }
-            }
-            let result = score
+            let result = matcher.evaluate(buffer: buffer, liveSubject: subject, elevation: elevation)
             await MainActor.run {
                 self.matchInFlight = false
-                if self.ghostPrint != nil { self.matchScore = result }
+                guard self.matcher === matcher else { return } // target changed meanwhile
+                // Smooth so the % and the "Matched!" cue don't flicker with hand shake.
+                let previous = self.matchScore ?? result.score
+                let smoothed = previous * 0.6 + result.score * 0.4
+                if abs(smoothed - (self.loggedMatch ?? -1)) >= 0.05 {
+                    self.loggedMatch = smoothed
+                    print(String(format: "[match] %.0f%% (raw %.0f%%) cue: %@", smoothed * 100, result.score * 100, result.cue?.text ?? "-"))
+                }
+                self.matchScore = smoothed
+                self.matchCue = result.cue
+                self.matchBigMiss = result.bigMiss
             }
         }
-    }
-
-    nonisolated private static func featurePrint(_ handler: VNImageRequestHandler) -> VNFeaturePrintObservation? {
-        let request = VNGenerateImageFeaturePrintRequest()
-        try? handler.perform([request])
-        return request.results?.first
     }
 }

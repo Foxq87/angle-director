@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 
 struct ContentView: View {
@@ -5,6 +6,8 @@ struct ContentView: View {
     @StateObject private var coach = LiveCoach()
     @StateObject private var vm = DirectorViewModel()
     @ObservedObject private var spend = Spend.shared
+    @ObservedObject private var server = ServerStatus.shared
+    @State private var pickedItem: PhotosPickerItem?
 
     @State private var showDebug = false
     @State private var showSettings = false
@@ -69,7 +72,20 @@ struct ContentView: View {
         .onChange(of: vm.selectedID) {
             coach.setTarget(vm.selectedCard?.tip, ghost: vm.ghostImage)
         }
-        .sheet(isPresented: $showSettings) { SettingsSheet() }
+        .onChange(of: vm.busy) {
+            coach.cloudPaused = vm.busy // previews get both fal slots; on-device cues keep running
+        }
+        .task { await server.keepChecking() }
+        .sheet(isPresented: $showSettings, onDismiss: { Task { await server.refresh() } }) { SettingsSheet() }
+        .onChange(of: pickedItem) {
+            guard let item = pickedItem else { return }
+            Task {
+                if let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data) {
+                    vm.usePicked(image)
+                }
+                pickedItem = nil
+            }
+        }
     }
 
     @ViewBuilder private var cameraLayer: some View {
@@ -87,12 +103,23 @@ struct ContentView: View {
             RoundIcon(systemName: "gearshape") { showSettings = true }
             Spacer()
             VStack(spacing: 1) {
-                (Text("Angle").bold() + Text("Director").bold().foregroundColor(accent)).font(.subheadline)
+                HStack(spacing: 6) {
+                    (Text("Angle").bold() + Text("Director").bold().foregroundColor(accent)).font(.subheadline)
+                    ServerBadge(state: server.state)
+                }
                 Text(String(format: "$%.4f · %d calls · %@", spend.dollars, spend.calls, coach.cloudStatus))
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.white.opacity(0.7))
             }
             Spacer()
+            PhotosPicker(selection: $pickedItem, matching: .images) {
+                Image(systemName: "photo.on.rectangle")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .glassCircle()
+            }
+            .accessibilityLabel("Use a photo from the library")
             RoundIcon(systemName: showDebug ? "eye.fill" : "eye") { showDebug.toggle() }
         }
         .padding(.horizontal, 16)
@@ -190,6 +217,27 @@ struct ContentView: View {
         .padding(.top, 24)
         .padding(.bottom, 8)
         .background(LinearGradient(colors: [.clear, .black.opacity(0.7)], startPoint: .top, endPoint: .center).ignoresSafeArea())
+    }
+}
+
+// MARK: - Server badge: never demo MOCK data by accident
+
+struct ServerBadge: View {
+    let state: ServerStatus.State
+    var body: some View {
+        let (text, color): (String, Color) = {
+            switch state {
+            case .checking: return ("…", .gray)
+            case .live: return ("LIVE", .green)
+            case .mock: return ("MOCK", .orange)
+            case .offline: return ("OFFLINE", .red)
+            }
+        }()
+        Text(text)
+            .font(.system(size: 9, weight: .heavy))
+            .padding(.horizontal, 5).padding(.vertical, 2)
+            .background(color.opacity(0.85), in: Capsule())
+            .foregroundStyle(.black)
     }
 }
 
@@ -402,6 +450,16 @@ struct DebugOverlay: View {
 struct SettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var url = UserDefaults.standard.string(forKey: "serverURL") ?? ""
+    @ObservedObject private var server = ServerStatus.shared
+
+    private var statusText: String {
+        switch server.state {
+        case .checking: return "Checking…"
+        case .live: return "LIVE (real fal calls)"
+        case .mock: return "MOCK (canned data)"
+        case .offline(let why): return "Offline: \(why)"
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -414,7 +472,17 @@ struct SettingsSheet: View {
                 } header: {
                     Text("Server URL")
                 } footer: {
-                    Text("Now using \(API.baseURL.absoluteString). Leave empty for the build default.")
+                    Text("Optional. Leave empty: the app tries your Mac's server, then the cloud server.")
+                }
+                Section("Server") {
+                    LabeledContent("Status", value: statusText)
+                    if !server.activeHost.isEmpty { LabeledContent("Using", value: server.activeHost) }
+                    if let m = server.models {
+                        LabeledContent("Live cues", value: m.live ?? "-")
+                        LabeledContent("Director", value: m.director ?? "-")
+                        LabeledContent("Previews", value: m.preview ?? "-")
+                    }
+                    Button("Check again") { Task { await server.refresh() } }
                 }
                 Section("Session") {
                     LabeledContent("Session id", value: String(API.sessionID.prefix(8)))
@@ -424,7 +492,7 @@ struct SettingsSheet: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        UserDefaults.standard.set(url.trimmingCharacters(in: .whitespaces), forKey: "serverURL")
+                        UserDefaults.standard.set(url.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "serverURL")
                         dismiss()
                     }
                 }

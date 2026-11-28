@@ -1,7 +1,9 @@
+import Photos
 import SwiftUI
 import UIKit
 
-/// Shutter -> saved photo -> "Generate better angles" -> VLM plans 3 angles -> 3 previews in parallel -> ghost.
+/// Shutter -> saved photo -> "Generate better angles" -> a low hero angle starts rendering at once while the
+/// VLM plans 2 more -> those 2 render -> tap one -> ghost.
 @MainActor
 final class DirectorViewModel: ObservableObject {
     struct Card: Identifiable {
@@ -21,6 +23,10 @@ final class DirectorViewModel: ObservableObject {
     @Published var showGeneratePrompt = false
     @Published var flash = false
 
+    /// Rendered the moment you tap Generate, without waiting for the planner: a low angle flatters almost
+    /// any subject, and it saves the planner's ~5 s on the first card.
+    static let heroTip = Tip(title: "Low hero angle", horizontalAngle: 0, verticalAngle: -25, zoom: 5)
+
     private var runID = UUID()
     private var promptTask: Task<Void, Never>?
 
@@ -35,23 +41,46 @@ final class DirectorViewModel: ObservableObject {
         Task { try? await Task.sleep(for: .milliseconds(120)); flash = false }
         do {
             let photo = try await camera.capture()
-            UIImageWriteToSavedPhotosAlbum(photo, nil, nil, nil)
-            lastPhoto = photo
-            status = "Saved to Photos ✓"
-            showGeneratePrompt = true
-            promptTask?.cancel()
-            promptTask = Task {
-                try? await Task.sleep(for: .seconds(15))
-                if !Task.isCancelled { showGeneratePrompt = false }
-            }
+            offerGenerate(for: photo)
+            status = await Self.save(photo) ? "Saved to Photos ✓" : "Photo taken (Photos access is off)"
         } catch {
             status = "Error: \(error.localizedDescription)"
         }
     }
 
+    /// A real photo from the library (demo backup: a known-good scene).
+    func usePicked(_ photo: UIImage) {
+        offerGenerate(for: photo)
+        status = "Photo loaded"
+    }
+
+    private func offerGenerate(for photo: UIImage) {
+        lastPhoto = photo
+        showGeneratePrompt = true
+        promptTask?.cancel()
+        promptTask = Task {
+            try? await Task.sleep(for: .seconds(15))
+            if !Task.isCancelled { showGeneratePrompt = false }
+        }
+    }
+
+    private static func save(_ photo: UIImage) async -> Bool {
+        let access = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard access == .authorized || access == .limited else { return false }
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAsset(from: photo)
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
     // MARK: - Generate better angles
 
-    /// Sends THE captured photo to the director, then renders the 3 previews in parallel.
+    /// Starts the hero preview at once; meanwhile the director plans 2 more angles for THE captured photo,
+    /// which render as soon as they arrive. The server keeps all of them inside the account's fal slots.
     func generate() async {
         guard let photo = lastPhoto else { return }
         promptTask?.cancel()
@@ -63,29 +92,38 @@ final class DirectorViewModel: ObservableObject {
         cards = []
         defer { if runID == run { busy = false } }
 
+        // 640 px (~0.31 MP): render time and cost grow with pixel count; plenty for cards and the ghost.
+        guard let uri = photo.jpegDataURI(maxSide: 640) else {
+            status = "Error: could not encode photo"
+            return
+        }
+        let start = Date()
+        let hero = Card(id: UUID(), tip: Self.heroTip)
+        cards = [hero]
+        status = "Rendering a low angle, planning 2 more…"
+        async let heroDone: Void = render(hero, image: uri, run: run)
+
         do {
-            guard let uri = photo.jpegDataURI(maxSide: 1024) else { throw APIError.message("Could not encode photo") }
-            status = "Finding better angles…"
-            let start = Date()
-            let plan: DirectResponse = try await API.post("api/direct", body: DirectRequest(image: uri))
-            guard runID == run else { return }
-            Spend.shared.add(plan.cost)
-
-            cards = plan.tips.map { Card(id: $0.id, tip: $0) }
-            status = "Rendering \(cards.count) angles…"
-            let source = plan.imageUrl ?? uri // server uploads once and hands back a URL
-
-            let pending = cards
-            await withTaskGroup(of: Void.self) { group in
-                for card in pending {
-                    group.addTask { await self.render(card, image: source, run: run) }
+            let plan: DirectResponse = try await API.post(
+                "api/direct", body: DirectRequest(image: uri, count: 2, taken: [Self.heroTip]))
+            if runID == run {
+                Spend.shared.add(plan.cost)
+                let rest = plan.tips.prefix(2).map { Card(id: $0.id, tip: $0) }
+                cards += rest
+                status = "Rendering \(cards.count) angles…"
+                let source = plan.imageUrl ?? uri // the server uploaded the photo once; reuse its URL
+                await withTaskGroup(of: Void.self) { group in
+                    for card in rest {
+                        group.addTask { await self.render(card, image: source, run: run) }
+                    }
                 }
             }
-            if runID == run {
-                status = String(format: "Ready in %.1fs · tap one to match it", Date().timeIntervalSince(start))
-            }
         } catch {
-            if runID == run { status = "Error: \(error.localizedDescription)" }
+            if runID == run { status = "Planner error: \(error.localizedDescription)" }
+        }
+        await heroDone
+        if runID == run, !status.hasPrefix("Planner error") {
+            status = String(format: "Ready in %.1fs · tap one to match it", Date().timeIntervalSince(start))
         }
     }
 

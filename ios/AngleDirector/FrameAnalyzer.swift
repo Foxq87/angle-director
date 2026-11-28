@@ -66,6 +66,20 @@ final class FrameAnalyzer {
         return result
     }
 
+    /// The main subject of a still image (the ghost): largest person, else largest face, else the salient region.
+    static func subject(in handler: VNImageRequestHandler) -> CGRect? {
+        let faces = VNDetectFaceRectanglesRequest()
+        let humans = VNDetectHumanRectanglesRequest()
+        humans.upperBodyOnly = false
+        try? handler.perform([faces, humans])
+        if let human = humans.results?.max(by: { $0.boundingBox.area < $1.boundingBox.area }) { return flip(human.boundingBox) }
+        if let face = faces.results?.max(by: { $0.boundingBox.area < $1.boundingBox.area }) { return flip(face.boundingBox) }
+        let saliency = VNGenerateAttentionBasedSaliencyImageRequest()
+        try? handler.perform([saliency])
+        guard let objects = saliency.results?.first?.salientObjects, !objects.isEmpty else { return nil }
+        return flip(objects.dropFirst().reduce(objects[0].boundingBox) { $0.union($1.boundingBox) })
+    }
+
     /// Vision uses a bottom-left origin; SwiftUI uses top-left.
     private static func flip(_ r: CGRect) -> CGRect {
         CGRect(x: r.minX, y: 1 - r.maxY, width: r.width, height: r.height)
