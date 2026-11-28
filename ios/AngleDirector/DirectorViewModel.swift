@@ -35,6 +35,11 @@ final class DirectorViewModel: ObservableObject {
     @Published var poseDemo: PoseCard?   // full-screen pose to show the subject
     @Published var planType: ShootType?
     @Published var viewerOpen = false     // full-screen view of the last photo (thumbnail tap)
+    @Published var stories: [StoryClip] = []
+    @Published var storyBusy = false
+    @Published var storyStatus = ""
+    @Published var storyPlayer: StoryClip?
+    @Published var showStoryPrompt = false // "Make a 5 s story" after a shot in Video mode
     @Published private(set) var photoID = UUID()          // changes with every new photo
     @Published private(set) var generatedFor: UUID?       // the photo the current previews belong to
     private var recentTitles: [String] = []               // sent as "avoid" so repeated generates differ
@@ -101,6 +106,7 @@ final class DirectorViewModel: ObservableObject {
     private func offerGenerate(for photo: UIImage) {
         lastPhoto = photo
         photoID = UUID()
+        storyStatus = ""
     }
 
     /// Saves to the photo gallery (only for your own shots, or when you tap Save on a preview).
@@ -277,6 +283,52 @@ final class DirectorViewModel: ObservableObject {
         Task { await renderPose(card, image: source, run: run, item: item) }
     }
 
+    // MARK: - Stories (Video mode)
+
+    var storiesForPhoto: [StoryClip] { stories.filter { $0.photoID == photoID } }
+
+    /// 9:16 crop of the photo → the server picks the camera move → H3 Max renders 5 s → saved to the library
+    /// and opened in the player, ready to share.
+    func makeStory(type: ShootType?, forced: Bool) async {
+        guard let photo = lastPhoto, !storyBusy else { return }
+        showStoryPrompt = false
+        storyBusy = true
+        defer { storyBusy = false }
+        let item = photoID
+        LibraryStore.shared.begin(id: item, photo: photo, type: type)
+        storyStatus = "Framing for 9:16…"
+        let frame = await Task.detached(priority: .userInitiated) { StoryFrame.make(from: photo) }.value
+        guard let uri = frame.jpegDataURI(maxSide: 1280, quality: 0.85) else {
+            storyStatus = "Could not prepare the photo"
+            return
+        }
+        do {
+            storyStatus = "Choosing the camera move…"
+            let plan: StoryPlan = try await API.post(
+                "api/story/plan", body: StoryPlanRequest(image: uri, type: forced ? type?.rawValue : nil), timeout: Self.callTimeout)
+            Spend.shared.add(plan.cost)
+            storyStatus = "Rendering “\(plan.title)” · 5 s…"
+            let result: StoryRenderResponse = try await API.post(
+                "api/story/render", body: StoryRenderRequest(image: plan.imageUrl ?? uri, prompt: plan.prompt), timeout: 160)
+            Spend.shared.add(result.cost)
+            var temp: URL?
+            if let s = result.url, let url = URL(string: s) {
+                storyStatus = "Downloading…"
+                temp = try await URLSession.shared.download(from: url).0
+            }
+            let id = UUID()
+            let video = LibraryStore.shared.addStory(to: item, storyID: id, title: plan.title, move: plan.move,
+                                                     poster: frame, videoAt: temp)
+            let clip = StoryClip(id: id, photoID: item, title: plan.title, move: plan.move, poster: frame, videoURL: video)
+            stories.append(clip)
+            storyStatus = ""
+            storyPlayer = clip // ready to share
+        } catch {
+            storyStatus = "Story failed: \(Self.describe(error)) · tap to try again"
+            showStoryPrompt = photoID == item
+        }
+    }
+
     // MARK: - Library
 
     /// Reopens a past generation as the current photo: compare, match its angles, show its poses.
@@ -292,9 +344,13 @@ final class DirectorViewModel: ObservableObject {
         generatedFor = entry.id
         sourceImage = photo.jpegDataURI(maxSide: 640) // lets you retry or add poses later
         planType = entry.type.flatMap(ShootType.init(rawValue:))
-        cards = entry.previews.filter { !$0.isPose }.map {
+        cards = entry.previews.filter { !$0.isPose && !$0.story }.map {
             Card(id: $0.id, tip: $0.tip ?? Tip(title: $0.title, horizontalAngle: 0, verticalAngle: 0, zoom: 5),
                  image: store.image($0.file), ms: $0.ms)
+        }
+        stories = entry.previews.filter(\.story).map {
+            StoryClip(id: $0.id, photoID: entry.id, title: $0.title, move: $0.move ?? "", poster: store.image($0.file) ?? photo,
+                      videoURL: $0.videoFile.map { store.url($0) })
         }
         poses = entry.previews.filter(\.isPose).map {
             PoseCard(id: $0.id, pose: Pose(title: $0.title, prompt: $0.posePrompt ?? ""), image: store.image($0.file),

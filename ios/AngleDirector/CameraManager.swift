@@ -12,6 +12,8 @@ final class CameraManager: NSObject, ObservableObject {
     @Published private(set) var zoomPresets: [CGFloat] = [1, 2]
     @Published private(set) var displayZoom: CGFloat = 1
     @Published private(set) var simulatedFrame: UIImage? // Simulator only
+    /// Back camera, or front for selfies.
+    @Published private(set) var position: AVCaptureDevice.Position = .back
 
     /// Called on the video queue about 10 times a second with a portrait frame.
     var onFrame: ((CVPixelBuffer) -> Void)?
@@ -76,18 +78,7 @@ final class CameraManager: NSObject, ObservableObject {
         session.beginConfiguration()
         defer { session.commitConfiguration() }
         session.sessionPreset = .photo
-
-        // Prefer virtual multi-lens devices so zoom presets switch lenses optically.
-        let types: [AVCaptureDevice.DeviceType] = [
-            .builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera,
-        ]
-        guard
-            let device = types.lazy.compactMap({ AVCaptureDevice.default($0, for: .video, position: .back) }).first,
-            let input = try? AVCaptureDeviceInput(device: device),
-            session.canAddInput(input), session.canAddOutput(photoOutput), session.canAddOutput(videoOutput)
-        else { return }
-
-        session.addInput(input)
+        guard attachCamera(.back), session.canAddOutput(photoOutput), session.canAddOutput(videoOutput) else { return }
         session.addOutput(photoOutput)
 
         videoOutput.videoSettings = [
@@ -96,11 +87,60 @@ final class CameraManager: NSObject, ObservableObject {
         videoOutput.alwaysDiscardsLateVideoFrames = true
         videoOutput.setSampleBufferDelegate(self, queue: videoQueue)
         session.addOutput(videoOutput)
+        orientVideoConnection()
+    }
+
+    private func orientVideoConnection() {
         if let connection = videoOutput.connection(with: .video), connection.isVideoRotationAngleSupported(90) {
             connection.videoRotationAngle = 90 // portrait frames, so Vision sees the image upright
         }
+    }
 
+    // MARK: - Front / back
+
+    /// Switches between the back camera and the front (selfie) camera.
+    func flip() {
+        let next: AVCaptureDevice.Position = position == .back ? .front : .back
+        #if targetEnvironment(simulator)
+        position = next
+        zoomPresets = next == .front ? [1] : [0.5, 1, 1.5, 2, 3]
+        displayZoom = 1
+        #else
+        sessionQueue.async {
+            self.session.beginConfiguration()
+            let previous = self.session.inputs
+            previous.forEach { self.session.removeInput($0) }
+            if !self.attachCamera(next) { previous.forEach { if self.session.canAddInput($0) { self.session.addInput($0) } } }
+            self.orientVideoConnection()
+            self.session.commitConfiguration()
+        }
+        #endif
+    }
+
+    /// Adds the best camera for `position` as input and sets up its zoom presets. Runs on the session queue.
+    @discardableResult
+    private func attachCamera(_ position: AVCaptureDevice.Position) -> Bool {
+        // Back: prefer virtual multi-lens devices so zoom presets switch lenses optically.
+        let types: [AVCaptureDevice.DeviceType] = position == .back
+            ? [.builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera]
+            : [.builtInTrueDepthCamera, .builtInWideAngleCamera]
+        guard
+            let device = types.lazy.compactMap({ AVCaptureDevice.default($0, for: .video, position: position) }).first,
+            let input = try? AVCaptureDeviceInput(device: device),
+            session.canAddInput(input)
+        else { return false }
+        session.addInput(input)
         self.device = device
+        if position == .front {
+            wideBase = 1
+            DispatchQueue.main.async {
+                self.position = .front
+                self.zoomPresets = [1]
+                self.displayZoom = 1
+            }
+            applyZoom(1)
+            return true
+        }
         let lenses = device.constituentDevices.map(\.deviceType)
         let switchOvers = device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat(truncating: $0) }
         let hasUltraWide = lenses.contains(.builtInUltraWideCamera)
@@ -112,8 +152,13 @@ final class CameraManager: NSObject, ObservableObject {
             let tele = (teleFactor / wideBase).rounded()
             if tele > 2 { presets.append(tele) }
         }
-        DispatchQueue.main.async { self.zoomPresets = presets }
+        DispatchQueue.main.async {
+            self.position = .back
+            self.zoomPresets = presets
+            self.displayZoom = 1
+        }
         applyZoom(1)
+        return true
     }
 
     // MARK: - Zoom
@@ -177,7 +222,13 @@ final class CameraManager: NSObject, ObservableObject {
             self.simTime += 0.1
             // The "subject" drifts slowly so scene-change detection and cues have something to react to.
             if self.simulatedFrame == nil || Int(self.simTime * 10) % 5 == 0 {
-                let image = SyntheticScene.render(time: self.simTime, zoom: self.displayZoom)
+                var image = SyntheticScene.render(time: self.simTime, zoom: self.displayZoom)
+                if self.position == .front, let cg = image.cgImage {
+                    image = UIImage(cgImage: cg, scale: 1, orientation: .upMirrored) // looks like a selfie view
+                    let format = UIGraphicsImageRendererFormat()
+                    format.scale = 1
+                    image = UIGraphicsImageRenderer(size: image.size, format: format).image { _ in image.draw(at: .zero) }
+                }
                 self.simulatedFrame = image
                 if let buffer = SyntheticScene.pixelBuffer(from: image) { self.setLatest(buffer) }
             }

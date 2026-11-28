@@ -439,11 +439,11 @@ function sendError(res, e) {
 
 // ---------- image renders (angles and poses) ----------
 
-/** One fal image render inside our slot budget and the 60 s limit; logs queue vs render time. Returns {url, cost}. */
-async function renderImage(endpoint, input, t0, label) {
+/** One fal job inside our slot budget and a time limit (cancelled at fal past it). Returns fal's output. */
+async function runFal(endpoint, input, t0, label, timeoutMs = CALL_TIMEOUT_MS) {
   let startedAt = 0; // when fal actually began rendering (the rest of the time was spent in fal's queue)
   let requestId;
-  const deadline = t0 + CALL_TIMEOUT_MS;
+  const deadline = t0 + timeoutMs;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(0, deadline - Date.now()));
   let out;
@@ -464,17 +464,23 @@ async function renderImage(endpoint, input, t0, label) {
     if (controller.signal.aborted || e instanceof TimeoutError) {
       if (requestId) fal.queue.cancel(endpoint, { requestId }).catch(() => {}); // stop it at fal too
       console.warn(`  ${label}: cancelled after ${((Date.now() - t0) / 1000).toFixed(0)}s (${startedAt ? "was rendering" : "still queued"})`);
-      throw new TimeoutError(`Timed out after ${CALL_TIMEOUT_MS / 1000}s (fal is busy)`);
+      throw new TimeoutError(`Timed out after ${timeoutMs / 1000}s (fal is busy)`);
     }
     throw e;
   } finally {
     clearTimeout(timer);
   }
-  const img = out.images?.[0];
-  const mp = img?.width && img?.height ? (img.width * img.height) / 1e6 : 1;
   if (startedAt) {
     console.log(`  ${label}: waited ${((startedAt - t0) / 1000).toFixed(1)}s, rendered ${((Date.now() - startedAt) / 1000).toFixed(1)}s`);
   }
+  return out;
+}
+
+/** One image render (angles, poses). Returns {url, cost}. */
+async function renderImage(endpoint, input, t0, label) {
+  const out = await runFal(endpoint, input, t0, label);
+  const img = out.images?.[0];
+  const mp = img?.width && img?.height ? (img.width * img.height) / 1e6 : 1;
   return { url: img?.url, cost: mp * PRICE_PER_MP }; // estimate: these endpoints don't return their cost
 }
 
@@ -548,6 +554,151 @@ app.post("/api/pose", async (req, res) => {
     const ms = Date.now() - t0;
     track(req, "pose", ms, cost);
     res.json({ url, ms, cost });
+  } catch (e) {
+    sendError(res, e);
+  }
+});
+
+// ---------- 4) Stories: a 5 s vertical (9:16) video made from one photo ----------
+// Step 1 (/api/story/plan): Gemini looks at the photo and picks the camera move that suits it (pan toward the
+// side with more interest, tilt up to the sky, push in on a face, turntable a product, reveal the view around a
+// person) and writes the video prompt. Step 2 (/api/story/render): H3 Max turns the photo into the clip.
+// The phone sends a 9:16 crop (H3 Max's video takes the shape of the input image).
+
+// First model the key may use wins: standard H3 Max, else the Turbo variant (a 403 moves on to the next).
+const VIDEO_MODELS = [process.env.VIDEO_MODEL || "minimax/h3-max/image-to-video", "minimax/h3-max-turbo/image-to-video"];
+const VIDEO_RESOLUTION = process.env.VIDEO_RESOLUTION || "768P";
+const VIDEO_SECONDS = 5;
+const VIDEO_PRICE_PER_S = { "480P": 0.05, "768P": 0.08, "1080P": 0.16 }; // H3 Max standard rates (fal page, Nov 2026)
+const VIDEO_TIMEOUT_MS = Number(process.env.VIDEO_TIMEOUT_MS || 150000);
+const STORY_MOVES = ["pan-left", "pan-right", "tilt-up", "tilt-down", "push-in", "pull-out", "orbit-left", "orbit-right",
+  "fly-forward", "crane-up", "reveal"];
+
+// How fast the camera should feel, per shoot type. Scenery used to come out as a slow drift; it now gets an
+// energetic move that covers real distance in 5 s. People and products stay smooth (speed distorts faces and labels).
+const STORY_PACE = {
+  view: "Dynamic, energetic camera movement that covers real distance within the 5 seconds, confident and steady like a gimbal or a drone, with strong parallax between foreground and background. Not a slow drift.",
+  person: "Smooth, steady gimbal motion with a clear sense of movement; the person stays sharp and undistorted.",
+  product: "Smooth, steady, premium motion; the product's shape and any text stay exact.",
+};
+
+function storyPlanPrompt(type) {
+  return `You are an AI cinematographer turning ONE photo into a 5-second vertical (9:16) Instagram story clip.
+${type ? `The user says this is a "${type}" shoot.` : 'First decide the shoot type: "person", "product" or "view".'}
+Design the SINGLE BEST camera movement for THIS exact situation, from the photo's composition and content.
+
+Moves and when to use them:
+- tilt-up (BOTTOM TO TOP): waterfalls, tall buildings, monuments, trees, cliffs; start low, sweep up to the top or the sky.
+- tilt-down (TOP TO BOTTOM): high viewpoints, stairs, a view descending onto a valley, a street or a table.
+- pan-left / pan-right: wide streets, coastlines, skylines, landscapes; sweep TOWARD the side with the most interest
+  (light, a path, the horizon opening up), never off the subject.
+- fly-forward: a drone-like flight forward, low over the foreground (water, a road, a field, a path) toward the main
+  feature, which grows large in frame.
+- crane-up: the camera rises vertically from near the ground, over the foreground, revealing the whole scene below.
+- orbit-left / orbit-right: a curved arc around a subject: a person, a statue, a car, a product, a plate of food.
+- push-in: emotional portraits, hero objects, doorways and alleys; a steady dolly forward.
+- pull-out: start close on the subject and pull back fast to reveal the environment around it.
+- reveal: start on a foreground element (a branch, a rock, a wall) and move past it to reveal the scene.
+
+Pace by type:
+- view (landscape, city, architecture): DYNAMIC. Prefer fly-forward, crane-up, a fast sweeping pan with foreground
+  parallax, a tilt up a tall feature, or a pull-out reveal. The move must cover real ground in 5 s: say how far it
+  travels (e.g. "sweeps the full width of the bay", "flies from the rocks to the base of the falls"). Use words like
+  swift, sweeping, soaring, rising, gliding fast. NEVER use slow, gentle, subtle, slight or drift.
+  Make the scene alive too: water rushing, clouds moving, leaves in the wind, traffic, birds.
+  If a person is in the view, keep them in frame the whole time: orbit around them, or pull out fast from them to
+  reveal the view; their face and body stay natural.
+- person (portrait or selfie): a confident push-in toward the face or an arc around the person; natural motion
+  (hair in the wind, a blink, a small smile). Keep the face and body undistorted and fully recognisable.
+- product (an object, food, a detail): a turntable orbit around it, or a smooth push-in to its best detail;
+  clean, steady, premium.
+
+Answer with ONLY valid raw JSON, no markdown:
+{"type":"person|product|view","move":"${STORY_MOVES.join("|")}","title":"2-4 words, e.g. Soaring crane up",
+ "prompt":"2-3 sentences for the video model: the exact camera move, its direction and how far it travels, what moves in the scene, the mood. Keep the exact same real place, lighting and subject. One continuous shot, no cuts, no text."}`;
+}
+
+const MOCK_STORIES = [
+  { type: "view", move: "fly-forward", title: "Fly-in to the falls", prompt: "A swift drone flight forward low over the rocks toward the waterfall." },
+  { type: "person", move: "push-in", title: "Hero push-in", prompt: "The camera pushes in steadily toward the person's face." },
+  { type: "product", move: "orbit-left", title: "Turntable orbit", prompt: "The camera orbits around the product." },
+];
+let mockStoryIndex = 0;
+
+app.post("/api/story/plan", async (req, res) => {
+  const t0 = Date.now();
+  try {
+    const { image } = req.body;
+    if (!image) return res.status(400).json({ error: "image missing" });
+    const hinted = typeOf(req.body.type);
+    if (MOCK) {
+      await heavy(() => sleep(500), t0 + CALL_TIMEOUT_MS);
+      const plan = MOCK_STORIES[mockStoryIndex++ % MOCK_STORIES.length];
+      track(req, "story-plan", Date.now() - t0);
+      return res.json({ ...plan, type: hinted || plan.type, image_url: image, ms: Date.now() - t0, mock: true });
+    }
+    const imageUrl = await uploadDataUri(image); // reused by the render call
+    const deadline = t0 + CALL_TIMEOUT_MS;
+    const { out } = await heavy(
+      () =>
+        callVision(
+          DIRECTOR_MODELS,
+          { image_urls: [imageUrl], system_prompt: storyPlanPrompt(hinted), prompt: "Plan the clip. JSON only.", temperature: 0.6, max_tokens: 400 },
+          AbortSignal.timeout(Math.max(1, deadline - Date.now()))
+        ),
+      deadline
+    );
+    const data = parseJson(out.output);
+    const plan = {
+      type: hinted || typeOf(data.type) || "view",
+      move: STORY_MOVES.includes(data.move) ? data.move : "push-in",
+      title: shortTitle(data.title, "Story"),
+      prompt: String(data.prompt || "").slice(0, 600) || "The camera pushes in steadily. Photorealistic, one continuous shot.",
+    };
+    plan.prompt += " " + STORY_PACE[plan.type]; // the render step only sees the prompt, so the pace travels with it
+    const ms = Date.now() - t0;
+    const cost = Number(out.usage?.cost || 0);
+    console.log(`  story plan: ${plan.type} | ${plan.move} | ${plan.title} | ${plan.prompt.slice(0, 120)}`);
+    track(req, "story-plan", ms, cost);
+    res.json({ ...plan, image_url: imageUrl, ms, cost });
+  } catch (e) {
+    sendError(res, e);
+  }
+});
+
+app.post("/api/story/render", async (req, res) => {
+  const t0 = Date.now();
+  try {
+    const { image, prompt } = req.body;
+    if (!image || !prompt) return res.status(400).json({ error: "image or prompt missing" });
+    if (MOCK) {
+      await mockRender(t0);
+      track(req, "story", Date.now() - t0);
+      return res.json({ url: null, poster: image, ms: Date.now() - t0, mock: true }); // the app animates the still
+    }
+    const input = {
+      prompt: `${prompt} Vertical 9:16 framing kept throughout. Photorealistic, one continuous shot, no cuts, no text.`,
+      image_url: await uploadDataUri(image),
+      duration: VIDEO_SECONDS,
+      resolution: VIDEO_RESOLUTION,
+      prompt_expansion_mode: "balanced",
+    };
+    let out;
+    for (;;) {
+      try {
+        out = await runFal(VIDEO_MODELS[0], input, t0, `story (${VIDEO_MODELS[0]})`, VIDEO_TIMEOUT_MS);
+        break;
+      } catch (e) {
+        const blocked = e.status === 403 || /does not have access/i.test(String(e.body?.detail || e.message));
+        if (!blocked || VIDEO_MODELS.length === 1) throw e;
+        console.warn(`  key can't use ${VIDEO_MODELS[0]}; using ${VIDEO_MODELS[1]} from now on`);
+        VIDEO_MODELS.shift();
+      }
+    }
+    const ms = Date.now() - t0;
+    const cost = VIDEO_SECONDS * (VIDEO_PRICE_PER_S[VIDEO_RESOLUTION] ?? 0.08); // estimate from the list price
+    track(req, "story", ms, cost);
+    res.json({ url: out.video?.url, ms, cost });
   } catch (e) {
     sendError(res, e);
   }
@@ -666,7 +817,7 @@ app.get("/api/health", (req, res) => {
   res.json({
     ok: true,
     mock: MOCK,
-    models: { live: LIVE_MODELS[0], director: DIRECTOR_MODELS[0], preview: ANGLE_ENDPOINT, pose: POSE_ENDPOINT, preview_steps: PREVIEW_STEPS },
+    models: { live: LIVE_MODELS[0], director: DIRECTOR_MODELS[0], preview: ANGLE_ENDPOINT, pose: POSE_ENDPOINT, video: VIDEO_MODELS[0], preview_steps: PREVIEW_STEPS },
     fal_slots: FAL_SLOTS,
     call_timeout_s: CALL_TIMEOUT_MS / 1000,
     token_required: Boolean(APP_TOKEN),

@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		1696E6BA5A439927EDE8E0B7 /* Story.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2967CC151CDB7E30D2883B35 /* Story.swift */; };
 		1B0F13325B32022CE9E07105 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47BAEEE007FD5F5335822243 /* ContentView.swift */; };
 		27CA06504E9E7B8B36D268F4 /* APIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 965FAB55D54EBB4E60103B46 /* APIClient.swift */; };
 		2F2F377B38FE081420A45C26 /* FrameAnalyzer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 106838FAF5AD7083A73C99ED /* FrameAnalyzer.swift */; };
@@ -21,6 +22,7 @@
 /* Begin PBXFileReference section */
 		106838FAF5AD7083A73C99ED /* FrameAnalyzer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrameAnalyzer.swift; sourceTree = "<group>"; };
 		2216E1F6E55F2BEFF0115F29 /* AngleDirector.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = AngleDirector.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		2967CC151CDB7E30D2883B35 /* Story.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Story.swift; sourceTree = "<group>"; };
 		31441C6F90CAFCFDDBFB1194 /* GhostMatcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GhostMatcher.swift; sourceTree = "<group>"; };
 		47BAEEE007FD5F5335822243 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		4A3C79EB4910758DC1ED2C3A /* LiveCoach.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveCoach.swift; sourceTree = "<group>"; };
@@ -54,6 +56,7 @@
 				F98030951B15984058CE8EC6 /* Info.plist */,
 				C336F88371CDE9333B9FD261 /* Library.swift */,
 				4A3C79EB4910758DC1ED2C3A /* LiveCoach.swift */,
+				2967CC151CDB7E30D2883B35 /* Story.swift */,
 			);
 			path = AngleDirector;
 			sourceTree = "<group>";
@@ -97,7 +100,7 @@
 				LastUpgradeCheck = 1430;
 				TargetAttributes = {
 					E2A7E6B545EA6D03BBB12E66 = {
-						DevelopmentTeam = "";
+						DevelopmentTeam = Q9T48C85G7;
 						ProvisioningStyle = Automatic;
 					};
 				};
@@ -158,6 +161,7 @@
 				A8670E1FFE9DB1946000C6F9 /* GhostMatcher.swift in Sources */,
 				44E799EE442E933EA0C3DFD2 /* Library.swift in Sources */,
 				E119E02897575BD57E77D137 /* LiveCoach.swift in Sources */,
+				1696E6BA5A439927EDE8E0B7 /* Story.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -230,7 +234,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				DEVELOPMENT_TEAM = "";
+				DEVELOPMENT_TEAM = Q9T48C85G7;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				INFOPLIST_FILE = AngleDirector/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -316,7 +320,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				DEVELOPMENT_TEAM = "";
+				DEVELOPMENT_TEAM = Q9T48C85G7;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				INFOPLIST_FILE = AngleDirector/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (

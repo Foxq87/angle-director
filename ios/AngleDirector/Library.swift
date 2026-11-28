@@ -11,6 +11,11 @@ struct LibraryEntry: Codable, Identifiable {
         var tip: Tip?           // angles: the camera move, so the ghost can be matched again
         var posePrompt: String? // poses: what to tell the subject
         var ms: Double?
+        var videoFile: String?  // stories: the 5 s clip (poster image is `file`)
+        var move: String?       // stories: the camera move
+        var isStory: Bool? = nil
+
+        var story: Bool { isStory == true }
     }
 
     let id: UUID // the photo's id in the view model
@@ -75,10 +80,30 @@ final class LibraryStore: ObservableObject {
         persist()
     }
 
+    /// Adds a story: its 9:16 first frame, and the downloaded clip (moved into the library) when there is one.
+    @discardableResult
+    func addStory(to id: UUID, storyID: UUID, title: String, move: String, poster: UIImage, videoAt temp: URL?) -> URL? {
+        guard let i = entries.firstIndex(where: { $0.id == id }) else { return nil }
+        let base = "\(id.uuidString)-\(storyID.uuidString)"
+        write(poster, to: base + ".jpg", maxSide: 1280)
+        var videoFile: String?
+        if let temp {
+            let dest = root.appendingPathComponent(base + ".mp4")
+            try? FileManager.default.removeItem(at: dest)
+            if (try? FileManager.default.moveItem(at: temp, to: dest)) != nil { videoFile = base + ".mp4" }
+        }
+        entries[i].previews.append(.init(id: storyID, title: title, isPose: false, file: base + ".jpg", tip: nil, posePrompt: nil,
+                                         ms: nil, videoFile: videoFile, move: move, isStory: true))
+        persist()
+        return videoFile.map { root.appendingPathComponent($0) }
+    }
+
+    func url(_ file: String) -> URL { root.appendingPathComponent(file) }
+
     func delete(_ id: UUID) {
         guard let i = entries.firstIndex(where: { $0.id == id }) else { return }
         let entry = entries.remove(at: i)
-        for file in [entry.photoFile] + entry.previews.map(\.file) {
+        for file in [entry.photoFile] + entry.previews.map(\.file) + entry.previews.compactMap(\.videoFile) {
             try? FileManager.default.removeItem(at: root.appendingPathComponent(file))
             cache.removeObject(forKey: file as NSString)
         }
@@ -159,9 +184,18 @@ private struct LibraryTile: View {
     let entry: LibraryEntry
     let store: LibraryStore
 
+    static func summary(angles: Int, poses: Int, stories: Int) -> String {
+        var parts: [String] = []
+        if angles > 0 { parts.append("\(angles) angle\(angles == 1 ? "" : "s")") }
+        if poses > 0 { parts.append("\(poses) pose\(poses == 1 ? "" : "s")") }
+        if stories > 0 { parts.append("\(stories) stor\(stories == 1 ? "y" : "ies")") }
+        return parts.isEmpty ? "no previews" : parts.joined(separator: " · ")
+    }
+
     var body: some View {
-        let angles = entry.previews.filter { !$0.isPose }.count
+        let angles = entry.previews.filter { !$0.isPose && !$0.story }.count
         let poses = entry.previews.filter(\.isPose).count
+        let stories = entry.previews.filter(\.story).count
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .bottomTrailing) {
                 Group {
@@ -193,7 +227,7 @@ private struct LibraryTile: View {
                 }
                 Text(entry.date, format: .dateTime.hour().minute()).font(.caption.bold())
                 Spacer()
-                Text(angles + poses == 0 ? "no previews" : "\(angles) angle\(angles == 1 ? "" : "s")" + (poses > 0 ? " · \(poses) pose\(poses == 1 ? "" : "s")" : ""))
+                Text(Self.summary(angles: angles, poses: poses, stories: stories))
                     .font(.caption2).foregroundStyle(.secondary)
             }
         }

@@ -15,6 +15,9 @@ struct ContentView: View {
     @AppStorage("liveCues") private var liveCues = true          // real-time suggestions on/off
     @AppStorage("showDebug") private var showDebug = false        // Vision boxes (Settings)
     @AppStorage("autoGenerate") private var autoGenerate = true   // start previews at the shutter (Settings)
+    @AppStorage("captureMode") private var captureMode = CaptureMode.photo.rawValue  // Photo or Video (stories)
+
+    private var mode: CaptureMode { CaptureMode(rawValue: captureMode) ?? .photo }
 
     static let accent = Color(red: 1.0, green: 0.83, blue: 0.3)
     private var accent: Color { Self.accent }
@@ -89,7 +92,8 @@ struct ContentView: View {
         }
         .fullScreenCover(item: $vm.poseDemo) { card in PoseDemoView(card: card, original: vm.lastPhoto) }
         .fullScreenCover(isPresented: $vm.viewerOpen) {
-            PhotoViewer(vm: vm, accent: accent) { generateNow(collapsed: false) }
+            PhotoViewer(vm: vm, accent: accent, mode: mode,
+                        onGenerate: { generateNow(collapsed: false) }, onMakeStory: { makeStoryNow() })
         }
         .fullScreenCover(isPresented: $showLibrary, onDismiss: {
             if openViewerAfterLibrary {
@@ -102,8 +106,18 @@ struct ContentView: View {
                 openViewerAfterLibrary = true
             }
         }
+        // The story player opens from whichever screen is on top: here, or the photo viewer when it's open.
+        .fullScreenCover(item: Binding(get: { vm.viewerOpen ? nil : vm.storyPlayer }, set: { vm.storyPlayer = $0 })) { clip in
+            StoryPlayerView(clip: clip)
+        }
         .task { await server.keepChecking() }
         .sheet(isPresented: $showSettings, onDismiss: { Task { await server.refresh() } }) { SettingsSheet() }
+    }
+
+    private func makeStoryNow() {
+        let type = coach.typeOverride ?? coach.shootType
+        let forced = coach.typeOverride != nil
+        Task { await vm.makeStory(type: type, forced: forced) }
     }
 
     /// The shoot type to plan for: the user's pick, else what the live coach detected.
@@ -176,6 +190,33 @@ struct ContentView: View {
         .padding(.top, 6)
     }
 
+    // MARK: - Story (Video mode)
+
+    private var storyButton: some View {
+        Button {
+            if !vm.storyBusy { makeStoryNow() }
+        } label: {
+            HStack(spacing: 8) {
+                if vm.storyBusy {
+                    ProgressView().tint(.black)
+                    Text(vm.storyStatus.isEmpty ? "Making your story…" : vm.storyStatus).lineLimit(1)
+                } else if !vm.storyStatus.isEmpty {
+                    Image(systemName: "arrow.clockwise")
+                    Text(vm.storyStatus).lineLimit(1)
+                } else {
+                    Image(systemName: "film.stack")
+                    Text("Make a 5 s story")
+                }
+            }
+            .font(.headline)
+            .padding(.horizontal, 20)
+            .frame(height: 48)
+            .background(accent, in: Capsule())
+            .foregroundStyle(.black)
+        }
+        .padding(.horizontal, 20)
+    }
+
     // MARK: - Preview cards: tabs, hide/show
 
     private var cardsHeader: some View {
@@ -195,6 +236,13 @@ struct ContentView: View {
             }
             if vm.busy || vm.posesBusy { ProgressView().tint(.white).scaleEffect(0.8) }
             Spacer()
+            Button {
+                vm.clear()
+            } label: {
+                Image(systemName: "xmark").font(.subheadline.bold()).foregroundStyle(.white)
+                    .frame(width: 36, height: 36).glassCircle()
+            }
+            .accessibilityLabel("Close previews")
             Button {
                 vm.cardsCollapsed = true
             } label: {
@@ -270,7 +318,13 @@ struct ContentView: View {
                 .padding(.horizontal, 24)
             }
 
-            ZoomRow(presets: camera.zoomPresets, current: camera.displayZoom, accent: accent) { camera.setZoom($0) }
+            if mode == .video, vm.lastPhoto != nil, vm.showStoryPrompt || vm.storyBusy || !vm.storyStatus.isEmpty {
+                storyButton.transition(.scale.combined(with: .opacity))
+            }
+
+            if camera.zoomPresets.count > 1 {
+                ZoomRow(presets: camera.zoomPresets, current: camera.displayZoom, accent: accent) { camera.setZoom($0) }
+            }
 
             HStack {
                 // The last photo: opens it full screen, with "Generate better angles" and before/after.
@@ -300,29 +354,35 @@ struct ContentView: View {
                 Button {
                     Task {
                         await vm.shoot(camera: camera)
-                        // Start planning + rendering right away, hidden: by the time you open the photo,
-                        // the previews are already on their way.
-                        if autoGenerate { generateNow(collapsed: true) }
+                        if mode == .video {
+                            vm.showStoryPrompt = true // a story costs ~$0.40, so it waits for your tap
+                        } else if autoGenerate {
+                            // Start planning + rendering right away, hidden: by the time you open the photo,
+                            // the previews are already on their way.
+                            generateNow(collapsed: true)
+                        }
                     }
                 } label: {
                     Circle()
                         .strokeBorder(.white, lineWidth: 4)
-                        .background(Circle().fill(.white.opacity(0.85)).padding(7))
+                        .background(Circle().fill(mode == .video ? Color.red : .white.opacity(0.85)).padding(mode == .video ? 12 : 7))
+                        .overlay {
+                            if mode == .video { Image(systemName: "sparkles").font(.title3.bold()).foregroundStyle(.white) }
+                        }
                         .frame(width: 78, height: 78)
+                        .animation(.spring(duration: 0.25), value: mode)
                 }
-                .accessibilityLabel("Take photo")
+                .accessibilityLabel(mode == .video ? "Take the photo for a story" : "Take photo")
 
                 Spacer()
 
-                Group {
-                    if !vm.cards.isEmpty {
-                        RoundIcon(systemName: "xmark", size: 52) { vm.clear() }
-                    } else {
-                        Color.clear.frame(width: 52, height: 52)
-                    }
-                }
+                // Flip between the back camera and the selfie camera.
+                RoundIcon(systemName: "arrow.triangle.2.circlepath.camera", size: 52) { camera.flip() }
+                    .accessibilityLabel(camera.position == .back ? "Switch to the front camera" : "Switch to the back camera")
             }
             .padding(.horizontal, 28)
+
+            ModeSwitch(mode: mode) { captureMode = $0.rawValue }
         }
         .padding(.top, 24)
         .padding(.bottom, 8)
@@ -546,7 +606,9 @@ struct BeforeAfterView: View {
 struct PhotoViewer: View {
     @ObservedObject var vm: DirectorViewModel
     let accent: Color
+    var mode: CaptureMode = .photo
     let onGenerate: () -> Void
+    var onMakeStory: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
     @State private var pickedItem: PhotosPickerItem?
     @State private var compareID: UUID?   // a preview (angle or pose) shown against the original
@@ -592,10 +654,13 @@ struct PhotoViewer: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if vm.lastPhoto != nil { bottom }
+            if vm.lastPhoto != nil {
+                if mode == .video { storyBottom } else { bottom }
+            }
         }
         .foregroundStyle(.white)
         .background(Color.black.ignoresSafeArea())
+        .fullScreenCover(item: $vm.storyPlayer) { clip in StoryPlayerView(clip: clip) }
         .onChange(of: pickedItem) {
             guard let item = pickedItem else { return }
             Task {
@@ -606,6 +671,46 @@ struct PhotoViewer: View {
                 pickedItem = nil
             }
         }
+    }
+
+    /// Video mode: make a 5 s story from this photo, or replay the ones already made.
+    @ViewBuilder private var storyBottom: some View {
+        VStack(spacing: 10) {
+            if !vm.storiesForPhoto.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(vm.storiesForPhoto) { clip in
+                            Button { vm.storyPlayer = clip } label: {
+                                ZStack {
+                                    Image(uiImage: clip.poster).resizable().scaledToFill()
+                                        .frame(width: 72, height: 128).clipShape(RoundedRectangle(cornerRadius: 10))
+                                    Image(systemName: "play.circle.fill").font(.title).foregroundStyle(.white)
+                                }
+                                .overlay(alignment: .bottom) {
+                                    Text(clip.moveLabel).font(.caption2.bold()).padding(4)
+                                        .background(.black.opacity(0.6), in: Capsule()).padding(4)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+            Button(action: { if !vm.storyBusy { onMakeStory() } }) {
+                HStack(spacing: 8) {
+                    if vm.storyBusy { ProgressView().tint(.black) } else { Image(systemName: "film.stack") }
+                    Text(vm.storyBusy ? (vm.storyStatus.isEmpty ? "Making your story…" : vm.storyStatus)
+                                      : vm.storiesForPhoto.isEmpty ? "Make a 5 s story" : "Make another story")
+                        .lineLimit(1)
+                }
+                .font(.headline).padding(.horizontal, 22).frame(height: 50)
+                .background(accent, in: Capsule()).foregroundStyle(.black)
+            }
+            .padding(.horizontal, 20)
+            Text("Vertical 9:16 · the app picks the camera move for this shot").font(.caption).foregroundStyle(.white.opacity(0.6))
+        }
+        .padding(.bottom, 10)
     }
 
     @ViewBuilder private var bottom: some View {
@@ -939,5 +1044,41 @@ extension View {
         } else {
             self.background(.ultraThinMaterial, in: Circle())
         }
+    }
+}
+
+// MARK: - Photo / Video switch (under the shutter, like the iOS Camera app: tap a word or swipe)
+
+enum CaptureMode: String { case photo, video }
+
+struct ModeSwitch: View {
+    let mode: CaptureMode
+    let onChange: (CaptureMode) -> Void
+
+    var body: some View {
+        HStack(spacing: 22) {
+            item("PHOTO", .photo)
+            item("VIDEO", .video)
+        }
+        .font(.footnote.weight(.bold))
+        .padding(.horizontal, 16)
+        .frame(height: 34)
+        .contentShape(Rectangle())
+        .gesture(DragGesture(minimumDistance: 20).onEnded { g in
+            if g.translation.width < -20 { onChange(.video) } else if g.translation.width > 20 { onChange(.photo) }
+        })
+    }
+
+    private func item(_ title: String, _ value: CaptureMode) -> some View {
+        Button { onChange(value) } label: {
+            Text(title)
+                .foregroundStyle(mode == value ? ContentView.accent : .white.opacity(0.8))
+                .padding(.vertical, 6)
+                .overlay(alignment: .bottom) {
+                    if mode == value { Circle().fill(ContentView.accent).frame(width: 5, height: 5).offset(y: 4) }
+                }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title.capitalized + (mode == value ? ", selected" : ""))
     }
 }

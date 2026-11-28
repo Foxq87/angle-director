@@ -70,6 +70,6 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.foxq87.angledirector # change if it clashes with your Apple ID
         TARGETED_DEVICE_FAMILY: "1"
         CODE_SIGN_STYLE: Automatic
-        DEVELOPMENT_TEAM: "" # set your team, or pick it in Signing & Capabilities
+        DEVELOPMENT_TEAM: Q9T48C85G7 # your Apple team (change for another account)
         API_BASE_URL: http:/$()/localhost:3000
         API_CLOUD_URL: "" # paste your Render/Railway URL here once deployed, e.g. https:/$()/angle-director.onrender.com
