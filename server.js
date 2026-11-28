@@ -24,6 +24,10 @@ const VISION_ENDPOINT = "openrouter/router/vision";
 const DIRECTOR_MODELS = [process.env.DIRECTOR_MODEL || "google/gemini-2.5-flash", "google/gemini-2.5-flash-lite"];
 const LIVE_MODELS = [process.env.LIVE_MODEL || "google/gemini-3.1-flash-lite", "google/gemini-2.5-flash-lite", "google/gemini-2.5-flash"];
 const ANGLE_ENDPOINT = "fal-ai/qwen-image-edit-2511-multiple-angles";
+// Pose demos: the multiple-angles model follows a pose instruction in additional_prompt (tested: "raise the right
+// arm, look right" works), so no extra key permission is needed. A dedicated editor that takes {prompt, image_urls}
+// (e.g. fal-ai/nano-banana/edit) can be swapped in with POSE_MODEL once the key allows it.
+const POSE_ENDPOINT = process.env.POSE_MODEL || ANGLE_ENDPOINT;
 const PREVIEW_STEPS = Number(process.env.PREVIEW_STEPS || 10); // model default is 28; fewer = faster
 const PRICE_PER_MP = 0.035; // multiple-angles list price, used to estimate preview cost
 // Upload the captured photo to fal storage once, then reuse the URL for the director + 3 previews.
@@ -175,15 +179,39 @@ function tryLiveSlot() {
   return true;
 }
 
-// ---------- 1) /api/direct: look at the captured photo, propose 3 better angles ----------
+// ---------- shoot types: people, products and views need different advice ----------
 
-function directorPrompt(count, taken) {
+const SHOOT_TYPES = ["person", "product", "view"];
+const PLAYBOOK = {
+  person:
+    'PERSON shoots: eyes on the upper third line, a little headroom, never crop at joints (ankles, knees, wrists), camera at chest-to-eye height (slightly lower makes people look taller), 2x for portraits (no face distortion), soft light on the face, a simple background separated from the person. You may also coach the SUBJECT\'s pose (kind "pose"), e.g. "Chin slightly down", "Turn shoulders a bit", "Relax your hands", "Weight on back leg".',
+  product:
+    "PRODUCT shoots (an object, food or detail): fill the frame with it, clean uncluttered background, a 45° three-quarter angle shows its shape, top-down for flat items (food, flat lays), avoid glare and harsh reflections, keep vertical edges straight, 2x compresses the background.",
+  view:
+    "VIEW shoots (landscape, city, architecture, interior): horizon perfectly level and on a third (never the middle), foreground interest for depth, 0.5x for wide vistas and interiors, straight verticals on buildings, step back to fit tall subjects.",
+};
+const typeOf = (t) => (SHOOT_TYPES.includes(t) ? t : undefined);
+
+/** Short card title: up to 5 words, never ending on a dangling "of/the/a/and/with/to". */
+function shortTitle(text, fallback) {
+  const words = String(text || fallback).trim().split(/\s+/).slice(0, 5);
+  while (words.length > 1 && /^(of|the|a|an|and|with|to|for|on|at|in)$/i.test(words[words.length - 1])) words.pop();
+  return words.join(" ");
+}
+
+// ---------- 1) /api/direct: look at the captured photo, propose better angles (+ poses for people) ----------
+
+function directorPrompt(count, taken, type) {
   const takenText = taken.length
     ? `\nThese viewpoints are ALREADY being rendered, so do not repeat or closely resemble them: ${taken
         .map((t) => `"${t.title}" (horizontal_angle ${t.horizontal_angle}, vertical_angle ${t.vertical_angle}, zoom ${t.zoom})`)
         .join("; ")}.`
     : "";
+  const typeText = type
+    ? `This is a "${type}" shoot. ${PLAYBOOK[type]}`
+    : `First decide the shoot type: "person", "product" or "view". Use the matching advice:\n${PLAYBOOK.person}\n${PLAYBOOK.product}\n${PLAYBOOK.view}`;
   return `You are a world-class photography director. Study the photo: subject, background, light, composition.
+${typeText}
 Propose exactly ${count} DIFFERENT camera viewpoints that would make a clearly better photo of the same subject.${takenText}
 Each must be reachable by the photographer (walk around the subject, crouch, raise the phone, step closer or back).
 
@@ -193,9 +221,22 @@ Camera parameters (they drive an AI that re-renders the scene from the new viewp
 - zoom: 0-10. 0 = wide, 5 = same distance, 10 = close-up.
 
 Make them clearly different from each other${taken.length ? " and from the ones already rendering" : ""} (e.g. one low, one orbit, one tighter or higher).
+
+If people are the subject ("person"), ALSO suggest exactly 3 poses for them: natural, flattering, doable in seconds and suited to the setting
+(e.g. look away over the shoulder, hand in pocket, cross the legs or ankles, lean on a wall or railing that is really there, sit on a step,
+walk toward the camera, arms crossed, touch the collar, laugh looking down). Each pose has a short title and one sentence describing the new
+pose of the SAME person precisely enough for an image editor. For "product" and "view", "poses" is an empty list.
+
 Answer with ONLY valid JSON, no markdown:
-{"tips":[{"title":"2-4 words, e.g. Low hero angle","horizontal_angle":0,"vertical_angle":-25,"zoom":5}]}`;
+{"type":"person|product|view","tips":[{"title":"2-4 words, e.g. Low hero angle","horizontal_angle":0,"vertical_angle":-25,"zoom":5}],
+ "poses":[{"title":"2-4 words, e.g. Look to the right","prompt":"The person turns their head and shoulders to look to their right, hands relaxed."}]}`;
 }
+
+const MOCK_POSES = [
+  { title: "Look to the right", prompt: "The person turns their head to look to their right." },
+  { title: "Hand in pocket", prompt: "The person puts one hand in a pocket and relaxes the other arm." },
+  { title: "Cross your legs", prompt: "The person crosses one leg in front of the other at the ankles." },
+];
 
 const MOCK_TIPS = [
   { title: "Low hero angle", horizontal_angle: 0, vertical_angle: -25, zoom: 5 },
@@ -211,40 +252,71 @@ app.post("/api/direct", async (req, res) => {
     // The app may already be rendering one angle (it starts "Low hero angle" right away): plan the rest.
     const count = clamp(req.body.count, 1, 3, 3);
     const taken = Array.isArray(req.body.taken) ? req.body.taken.slice(0, 3) : [];
+    const hintedType = typeOf(req.body.type); // from the app: user's choice or the live coach's best guess
     if (MOCK) {
       await heavy(() => sleep(600));
       const ms = Date.now() - t0;
       track(req, "direct", ms);
       const takenTitles = new Set(taken.map((t) => t.title));
       const tips = MOCK_TIPS.filter((t) => !takenTitles.has(t.title)).slice(0, count);
-      return res.json({ tips, image_url: image, ms, mock: true });
+      const type = hintedType || "person";
+      return res.json({ type, tips, poses: type === "person" ? MOCK_POSES : [], image_url: image, ms, mock: true });
     }
     const imageUrl = UPLOAD ? await uploadDataUri(image) : image;
     const { out } = await heavy(() =>
       callVision(DIRECTOR_MODELS, {
         image_urls: [imageUrl],
-        system_prompt: directorPrompt(count, taken),
+        system_prompt: directorPrompt(count, taken, hintedType),
         prompt: "Direct me. Return the JSON only.",
         temperature: 0.4,
-        max_tokens: 300,
+        max_tokens: 700,
       })
     );
     const data = parseJson(out.output);
     const tips = (data.tips || []).slice(0, count).map((t) => ({
-      title: String(t.title || "New angle").split(/\s+/).slice(0, 4).join(" "),
+      title: shortTitle(t.title, "New angle"),
       horizontal_angle: clamp(t.horizontal_angle, 0, 360, 0),
       vertical_angle: clamp(t.vertical_angle, -30, 90, 0),
       zoom: clamp(t.zoom, 0, 10, 5),
     }));
+    const type = hintedType || typeOf(data.type) || "product";
+    const poses =
+      type === "person"
+        ? (data.poses || []).slice(0, 3).map((p) => ({
+            title: shortTitle(p.title, "New pose"),
+            prompt: String(p.prompt || p.title || "").slice(0, 300),
+          }))
+        : [];
     const ms = Date.now() - t0;
     const cost = Number(out.usage?.cost || 0);
     track(req, "direct", ms, cost);
-    res.json({ tips, image_url: imageUrl, ms, cost });
+    res.json({ type, tips, poses, image_url: imageUrl, ms, cost });
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: e.message });
   }
 });
+
+// ---------- image renders (angles and poses) ----------
+
+/** One fal image render inside our slot budget; logs queue vs render time. Returns {url, cost}. */
+async function renderImage(endpoint, input, t0, label) {
+  let startedAt = 0; // when fal actually began rendering (the rest of the time was spent in fal's queue)
+  const { data: out } = await heavy(() =>
+    fal.subscribe(endpoint, {
+      onQueueUpdate: (u) => {
+        if (u.status === "IN_PROGRESS" && !startedAt) startedAt = Date.now();
+      },
+      input,
+    })
+  );
+  const img = out.images?.[0];
+  const mp = img?.width && img?.height ? (img.width * img.height) / 1e6 : 1;
+  if (startedAt) {
+    console.log(`  ${label}: waited ${((startedAt - t0) / 1000).toFixed(1)}s, rendered ${((Date.now() - startedAt) / 1000).toFixed(1)}s`);
+  }
+  return { url: img?.url, cost: mp * PRICE_PER_MP }; // estimate: these endpoints don't return their cost
+}
 
 // ---------- 2) /api/preview: render one tip from the new viewpoint ----------
 
@@ -260,27 +332,63 @@ app.post("/api/preview", async (req, res) => {
       return res.json({ url: image, ms, mock: true });
     }
     // Waits for one of our fal slots, then uses fal's queue API (never a 429 if someone else shares the key).
-    let startedAt = 0; // when fal actually began rendering (the rest of the time was spent in fal's queue)
-    const { data: out } = await heavy(() => fal.subscribe(ANGLE_ENDPOINT, {
-      onQueueUpdate: (u) => { if (u.status === "IN_PROGRESS" && !startedAt) startedAt = Date.now(); },
-      input: {
-      image_urls: [image],
-      horizontal_angle: clamp(tip.horizontal_angle, 0, 360, 0),
-      vertical_angle: clamp(tip.vertical_angle, -30, 90, 0),
-      zoom: clamp(tip.zoom, 0, 10, 5),
-      additional_prompt: "same subject, same lighting and colors, realistic smartphone photo",
-      num_inference_steps: PREVIEW_STEPS,
-      acceleration: "regular",
-      output_format: "jpeg",
-      num_images: 1,
-    } }));
-    const img = out.images?.[0];
-    const mp = img?.width && img?.height ? (img.width * img.height) / 1e6 : 1;
+    const { url, cost } = await renderImage(
+      ANGLE_ENDPOINT,
+      {
+        image_urls: [image],
+        horizontal_angle: clamp(tip.horizontal_angle, 0, 360, 0),
+        vertical_angle: clamp(tip.vertical_angle, -30, 90, 0),
+        zoom: clamp(tip.zoom, 0, 10, 5),
+        additional_prompt: "same subject, same lighting and colors, realistic smartphone photo",
+        num_inference_steps: PREVIEW_STEPS,
+        acceleration: "regular",
+        output_format: "jpeg",
+        num_images: 1,
+      },
+      t0,
+      "preview"
+    );
     const ms = Date.now() - t0;
-    const cost = mp * PRICE_PER_MP; // estimate: the endpoint does not return its cost
-    if (startedAt) console.log(`  preview: waited ${((startedAt - t0) / 1000).toFixed(1)}s, rendered ${((Date.now() - startedAt) / 1000).toFixed(1)}s`);
     track(req, "preview", ms, cost);
-    res.json({ url: img?.url, ms, cost });
+    res.json({ url, ms, cost });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---------- 2b) /api/pose: the same person, same camera, in a suggested pose (a demo to show the subject) ----------
+
+app.post("/api/pose", async (req, res) => {
+  const t0 = Date.now();
+  try {
+    const { image, pose } = req.body;
+    if (!image || !pose?.prompt) return res.status(400).json({ error: "image or pose missing" });
+    if (MOCK) {
+      await heavy(() => sleep(1500 + Math.random() * 1000));
+      const ms = Date.now() - t0;
+      track(req, "pose", ms);
+      return res.json({ url: image, ms, mock: true });
+    }
+    const edit = `${pose.prompt} Keep the same person, face, hair, clothes, background, lighting and camera framing. Realistic smartphone photo.`;
+    const input =
+      POSE_ENDPOINT === ANGLE_ENDPOINT
+        ? {
+            image_urls: [image],
+            horizontal_angle: 0, // camera stays put: only the person changes
+            vertical_angle: 0,
+            zoom: 5,
+            additional_prompt: edit,
+            num_inference_steps: PREVIEW_STEPS,
+            acceleration: "regular",
+            output_format: "jpeg",
+            num_images: 1,
+          }
+        : { prompt: edit, image_urls: [image], num_images: 1, output_format: "jpeg" };
+    const { url, cost } = await renderImage(POSE_ENDPOINT, input, t0, "pose");
+    const ms = Date.now() - t0;
+    track(req, "pose", ms, cost);
+    res.json({ url, ms, cost });
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: e.message });
@@ -289,9 +397,9 @@ app.post("/api/preview", async (req, res) => {
 
 // ---------- 3) /api/live: one short creative cue for the current frame ----------
 
-const LIVE_KINDS = ["height", "zoom", "tilt", "position", "distance", "ok"];
+const LIVE_KINDS = ["height", "zoom", "tilt", "position", "distance", "pose", "ok"];
 
-function livePrompt(target) {
+function livePrompt(target, ctx = {}) {
   let goal = "Make this a better photo.";
   if (target) {
     const v = Number(target.vertical_angle ?? 0);
@@ -307,31 +415,45 @@ function livePrompt(target) {
     if (z <= 3.5) parts.push("wider framing (further back)");
     goal = `The user wants to reach this target shot "${target.title || "target"}": ${parts.join(", ") || "same viewpoint"}. Steer them toward it.`;
   }
+  const hint = typeOf(ctx.type_hint);
+  const typeLine = hint
+    ? ctx.forced
+      ? `The user says this is a "${hint}" shoot: use that type.`
+      : `The phone's own detector guesses "${hint}"; correct it if the frame clearly says otherwise.`
+    : "";
+  const zoom = Number(ctx.zoom) || 1;
+  const zooms = Array.isArray(ctx.zooms) && ctx.zooms.length ? ctx.zooms.join(", ") : "0.5, 1, 2";
+  const last = ctx.last_cue ? `The last cue shown was "${ctx.last_cue}": repeat it only if it is still clearly the biggest problem.` : "";
   return `You coach a photographer live through their phone camera. ${goal}
-Give the ONE most useful next physical action, max 5 words, imperative. Examples: "Get to knee level", "Raise the phone higher", "Switch to 2x", "Step closer", "Walk left a few steps", "Subject to left third".
-If the shot already looks great, use kind "ok" and cue "Looks good".
-Return ONLY JSON: {"cue":"...","kind":"height|zoom|tilt|position|distance|ok","zoom":2}
-Include "zoom" (0.5, 1, 2, 3 or 5) only when kind is "zoom".`;
+First decide the shoot type: "person" (people are the subject), "product" (an object, food or detail up close) or "view" (landscape, city, architecture, interior). ${typeLine}
+Then give the ONE most useful next action FOR THAT TYPE, max 5 words, imperative.
+${PLAYBOOK.person}
+${PLAYBOOK.product}
+${PLAYBOOK.view}
+The camera is at ${zoom}x; available zooms: ${zooms}. Never suggest the zoom already in use. ${last}
+If the shot already looks great for its type, use kind "ok" and cue "Looks good".
+Return ONLY JSON: {"type":"person|product|view","cue":"...","kind":"height|zoom|tilt|position|distance|pose|ok","zoom":2}
+Include "zoom" only when kind is "zoom".`;
 }
 
 const MOCK_CUES = [
-  { cue: "Get to knee level", kind: "height" },
-  { cue: "Switch to 2x", kind: "zoom", zoom: 2 },
-  { cue: "Step closer", kind: "distance" },
-  { cue: "Subject to left third", kind: "position" },
-  { cue: "Looks good", kind: "ok" },
+  { type: "person", cue: "Chin slightly down", kind: "pose" },
+  { type: "person", cue: "Switch to 2x", kind: "zoom", zoom: 2 },
+  { type: "product", cue: "Fill the frame", kind: "distance" },
+  { type: "view", cue: "Horizon on lower third", kind: "tilt" },
+  { type: "person", cue: "Looks good", kind: "ok" },
 ];
 let mockCueIndex = 0;
 
 app.post("/api/live", async (req, res) => {
   const t0 = Date.now();
   try {
-    const { image, target } = req.body;
+    const { image, target, context } = req.body;
     if (!image) return res.status(400).json({ error: "image missing" });
     if (!tryLiveSlot()) return res.json({ skipped: true, ms: Date.now() - t0 }); // previews have priority
     try {
-      if (MOCK) return await mockLive(req, res, t0);
-      await realLive(req, res, t0, image, target);
+      if (MOCK) return await mockLive(req, res, t0, context || {});
+      await realLive(req, res, t0, image, target, context || {});
     } finally {
       releaseSlot();
     }
@@ -341,22 +463,25 @@ app.post("/api/live", async (req, res) => {
   }
 });
 
-async function mockLive(req, res, t0) {
+async function mockLive(req, res, t0, ctx) {
   await sleep(350 + Math.random() * 300);
-  const cue = MOCK_CUES[mockCueIndex++ % MOCK_CUES.length];
+  const forced = ctx.forced && typeOf(ctx.type_hint);
+  const pool = forced ? MOCK_CUES.filter((c) => c.type === forced || c.kind === "ok") : MOCK_CUES;
+  let cue = pool[mockCueIndex++ % pool.length];
+  if (forced) cue = { ...cue, type: forced };
   const ms = Date.now() - t0;
   track(req, "live", ms);
   return res.json({ ...cue, ms, mock: true });
 }
 
-async function realLive(req, res, t0, image, target) {
+async function realLive(req, res, t0, image, target, ctx) {
   const ask = async (url) =>
     callVision(LIVE_MODELS, {
       image_urls: [url],
-      system_prompt: livePrompt(target),
+      system_prompt: livePrompt(target, ctx),
       prompt: "Next cue? JSON only.",
       temperature: 0,
-      max_tokens: 60,
+      max_tokens: 80,
     });
   let out;
   try {
@@ -371,10 +496,11 @@ async function realLive(req, res, t0, image, target) {
   const kind = LIVE_KINDS.includes(data.kind) ? data.kind : "ok";
   const cue = String(data.cue || "Looks good").split(/\s+/).slice(0, 5).join(" ");
   const zoom = kind === "zoom" ? clamp(data.zoom, 0.5, 10, undefined) : undefined;
+  const type = ctx.forced && typeOf(ctx.type_hint) ? ctx.type_hint : typeOf(data.type);
   const ms = Date.now() - t0;
   const cost = Number(out.usage?.cost || 0);
   track(req, "live", ms, cost);
-  res.json({ cue, kind, zoom, ms, cost });
+  res.json({ type, cue, kind, zoom, ms, cost });
 }
 
 // The app calls this on launch and shows LIVE or MOCK in its header, so nobody demos mock data by accident.
@@ -382,7 +508,7 @@ app.get("/api/health", (req, res) => {
   res.json({
     ok: true,
     mock: MOCK,
-    models: { live: LIVE_MODELS[0], director: DIRECTOR_MODELS[0], preview: ANGLE_ENDPOINT, preview_steps: PREVIEW_STEPS },
+    models: { live: LIVE_MODELS[0], director: DIRECTOR_MODELS[0], preview: ANGLE_ENDPOINT, pose: POSE_ENDPOINT, preview_steps: PREVIEW_STEPS },
     fal_slots: FAL_SLOTS,
     token_required: Boolean(APP_TOKEN),
   });

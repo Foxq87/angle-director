@@ -4,7 +4,7 @@ import Vision
 
 /// One short, glanceable instruction.
 struct Cue: Equatable {
-    enum Kind: String { case level, tilt, height, zoom, position, distance, ok }
+    enum Kind: String { case level, tilt, height, zoom, position, distance, pose, ok }
     enum Source { case device, cloud }
 
     var text: String
@@ -23,6 +23,7 @@ struct Cue: Equatable {
         case .level: return "level"
         case .zoom: return "plus.magnifyingglass"
         case .distance: return "figure.walk"
+        case .pose: return "figure.stand"
         case .ok: return "checkmark.circle.fill"
         case .position:
             if lower.contains("left") { return "arrow.left" }
@@ -45,6 +46,11 @@ final class LiveCoach: ObservableObject {
     @Published private(set) var motionAvailable = false
     @Published private(set) var cloudStatus = "cloud: waiting"
     @Published private(set) var matchScore: Double?
+    /// What we're shooting: the user's choice, else the cloud model's read of the frame, else "person" when
+    /// Vision sees people. Drives which rules apply here and which playbook the cloud model uses.
+    @Published private(set) var shootType: ShootType?
+    @Published private(set) var typeOverride: ShootType?
+    private var cloudType: ShootType?
 
     // Tunables
     private let cloudInterval: TimeInterval = 3.5
@@ -73,13 +79,38 @@ final class LiveCoach: ObservableObject {
     private(set) var target: Tip?
     /// True while previews render: the fal account only runs 2 requests at once, so cloud cues step aside.
     var cloudPaused = false {
-        didSet { if cloudPaused { cloudStatus = "cloud: paused" } }
+        didSet {
+            guard cloudPaused != oldValue else { return }
+            if cloudPaused {
+                cloudStatus = "cloud: paused"
+            } else {
+                cloudStatus = "cloud: on"
+                forceCloud = true // ask again right away instead of waiting for the scene to change
+            }
+        }
     }
     private var matcher: GhostMatcher?
     private var matchCue: Cue?
     private var matchBigMiss = false
     private var matchInFlight = false
     private var lastMatch = Date.distantPast
+
+    /// nil = automatic.
+    func setTypeOverride(_ type: ShootType?) {
+        typeOverride = type
+        cloudCue = nil
+        forceCloud = true
+        updateShootType()
+    }
+
+    private var deviceType: ShootType? {
+        geometry.subjectKind == .person || geometry.subjectKind == .face ? .person : nil
+    }
+
+    private func updateShootType() {
+        let next = typeOverride ?? cloudType ?? deviceType
+        if next != shootType { shootType = next }
+    }
 
     // MARK: - Lifecycle
 
@@ -123,8 +154,9 @@ final class LiveCoach: ObservableObject {
 
     private func tick() {
         let now = Date()
-        roll = motion.roll
-        motionAvailable = motion.available
+        if abs(motion.roll - roll) > 0.3 { roll = motion.roll } // level indicator: skip sub-pixel updates
+        if motionAvailable != motion.available { motionAvailable = motion.available }
+        updateShootType()
         updateDisplayed(with: candidate(now: now), now: now)
         maybeAskCloud(now: now)
         maybeMatchGhost(now: now)
@@ -134,7 +166,8 @@ final class LiveCoach: ObservableObject {
     private func updateDisplayed(with next: Cue, now: Date) {
         if next == cue {
             pending = nil
-            cue = next // refresh source/zoom without restarting the timer
+            // Refresh source/zoom without restarting the timer, but don't publish (and re-render) for nothing.
+            if next.source != cue.source || next.zoom != cue.zoom || next.kind != cue.kind { cue = next }
             return
         }
         if pending != next {
@@ -195,7 +228,8 @@ final class LiveCoach: ObservableObject {
         if target != nil, let c = matchCue { return c }
 
         // 4) Mild tilt (or Vision's horizon when there is no motion data, e.g. Simulator).
-        if motion.available, upright, abs(motion.roll) > 3.5 {
+        // Scenery needs a dead-level horizon; people and products forgive a little.
+        if motion.available, upright, abs(motion.roll) > (shootType == .view ? 2 : 3.5) {
             return Cue(text: "Level the horizon", kind: .level)
         }
         if !motion.available, let h = geometry.horizonDegrees, abs(h) > 3 {
@@ -218,9 +252,25 @@ final class LiveCoach: ObservableObject {
         guard let subject = geometry.subject, geometry.subjectKind != .none else { return nil }
         let isPerson = geometry.subjectKind == .person || geometry.subjectKind == .face
         let center = subject.center
+        let type = shootType ?? (isPerson ? .person : nil)
+
+        // Scenery has no single subject to frame: leave composition to the horizon rule and the cloud model.
+        if type == .view { return nil }
 
         if center.x < 0.12 { return Cue(text: "Pan left slightly", kind: .position) }
         if center.x > 0.88 { return Cue(text: "Pan right slightly", kind: .position) }
+
+        if type == .product {
+            if subject.area < 0.12 {
+                let zoom = camera?.displayZoom ?? 1
+                if zoom < 2, camera?.zoomPresets.contains(2) == true {
+                    return Cue(text: "Switch to 2x", kind: .zoom, zoom: 2) // also compresses the background
+                }
+                return Cue(text: "Fill the frame", kind: .distance)
+            }
+            if subject.area > 0.85 { return Cue(text: "Step back a bit", kind: .distance) }
+            return nil
+        }
 
         if isPerson {
             if let face = geometry.face, face.minY < 0.04 {
@@ -260,6 +310,12 @@ final class LiveCoach: ObservableObject {
         lastCloudSent = now
         lastCloudSignature = signature
         let target = self.target
+        let context = LiveContext(
+            typeHint: (typeOverride ?? deviceType ?? cloudType)?.rawValue,
+            forced: typeOverride != nil,
+            zoom: Double(camera?.displayZoom ?? 1),
+            zooms: (camera?.zoomPresets ?? [1, 2]).map { Double($0) },
+            lastCue: cloudCue?.text ?? (cue.kind == .ok ? nil : cue.text))
 
         Task.detached(priority: .utility) {
             guard let uri = FrameEncoder.jpegDataURI(buffer) else {
@@ -268,7 +324,7 @@ final class LiveCoach: ObservableObject {
             }
             let started = Date()
             do {
-                let response: LiveResponse = try await API.post("api/live", body: LiveRequest(image: uri, target: target), timeout: 6)
+                let response: LiveResponse = try await API.post("api/live", body: LiveRequest(image: uri, target: target, context: context), timeout: 6)
                 let seconds = Date().timeIntervalSince(started)
                 await MainActor.run { self.receiveCloud(response, seconds: seconds) }
             } catch {
@@ -291,6 +347,10 @@ final class LiveCoach: ObservableObject {
         }
         Spend.shared.add(response.cost)
         cloudStatus = String(format: "cloud: %.1fs", seconds)
+        if let type = response.type.flatMap(ShootType.init(rawValue:)) {
+            cloudType = type
+            updateShootType()
+        }
         let kind = Cue.Kind(rawValue: response.kind ?? "ok") ?? .ok
         cloudCue = Cue(text: text, kind: kind, zoom: response.zoom.map { CGFloat($0) }, source: .cloud)
         cloudAt = Date()

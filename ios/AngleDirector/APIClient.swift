@@ -112,12 +112,35 @@ struct Tip: Codable, Identifiable, Equatable {
     }
 }
 
+/// What kind of photo this is: the coach and the planner give different advice for each.
+enum ShootType: String, Codable, CaseIterable, Identifiable {
+    case person, product, view
+    var id: String { rawValue }
+    var label: String {
+        switch self { case .person: "Portrait"; case .product: "Product"; case .view: "Scenery" }
+    }
+    var icon: String {
+        switch self { case .person: "person.fill"; case .product: "cube.fill"; case .view: "mountain.2.fill" }
+    }
+}
+
+/// A pose idea for the person in the photo; the server renders the same person doing it.
+struct Pose: Codable, Identifiable, Equatable {
+    var id = UUID()
+    let title: String
+    let prompt: String
+    enum CodingKeys: String, CodingKey { case title, prompt }
+}
+
 struct DirectRequest: Encodable {
     let image: String
     var count = 3
     var taken: [Tip] = [] // angles already rendering, so the planner picks different ones
+    var type: String?     // shoot type from the user or the live coach
 }
 struct DirectResponse: Decodable {
+    let type: String?
+    let poses: [Pose]?
     let tips: [Tip]
     let imageUrl: String?
     let ms: Double?
@@ -125,14 +148,25 @@ struct DirectResponse: Decodable {
 }
 
 struct PreviewRequest: Encodable { let image: String; let tip: Tip }
+struct PoseRequest: Encodable { let image: String; let pose: Pose }
 struct PreviewResponse: Decodable {
     let url: String?
     let ms: Double?
     let cost: Double?
 }
 
-struct LiveRequest: Encodable { let image: String; let target: Tip? }
+/// What the live model should know besides the frame, so it doesn't repeat itself or suggest the zoom in use.
+struct LiveContext: Encodable {
+    let typeHint: String?
+    let forced: Bool
+    let zoom: Double
+    let zooms: [Double]
+    let lastCue: String?
+}
+
+struct LiveRequest: Encodable { let image: String; let target: Tip?; let context: LiveContext }
 struct LiveResponse: Decodable {
+    let type: String?
     let cue: String?
     let kind: String?
     let skipped: Bool? // server gave the fal slots to previews; keep showing on-device cues

@@ -45,6 +45,7 @@ struct ContentView: View {
             VStack(spacing: 10) {
                 topBar
                 CuePill(cue: coach.cue, accent: accent) { zoom in camera.setZoom(zoom) }
+                ShootTypeChip(type: coach.shootType, isOverride: coach.typeOverride != nil) { coach.setTypeOverride($0) }
                 if !vm.status.isEmpty {
                     Text(vm.status)
                         .font(.caption)
@@ -65,6 +66,7 @@ struct ContentView: View {
         .animation(.easeInOut(duration: 0.25), value: vm.selectedID)
         .animation(.spring(duration: 0.35), value: vm.showGeneratePrompt)
         .animation(.spring(duration: 0.35), value: coach.cue)
+        .animation(.spring(duration: 0.3), value: vm.cardsCollapsed)
         .onAppear {
             camera.start()
             coach.start(camera: camera)
@@ -73,8 +75,12 @@ struct ContentView: View {
             coach.setTarget(vm.selectedCard?.tip, ghost: vm.ghostImage)
         }
         .onChange(of: vm.busy) {
-            coach.cloudPaused = vm.busy // previews get both fal slots; on-device cues keep running
+            coach.cloudPaused = vm.busy || vm.posesBusy // previews get both fal slots; on-device cues keep running
         }
+        .onChange(of: vm.posesBusy) {
+            coach.cloudPaused = vm.busy || vm.posesBusy
+        }
+        .fullScreenCover(item: $vm.poseDemo) { card in PoseDemoView(card: card, original: vm.lastPhoto) }
         .task { await server.keepChecking() }
         .sheet(isPresented: $showSettings, onDismiss: { Task { await server.refresh() } }) { SettingsSheet() }
         .onChange(of: pickedItem) {
@@ -109,6 +115,8 @@ struct ContentView: View {
                 }
                 Text(String(format: "$%.4f · %d calls · %@", spend.dollars, spend.calls, coach.cloudStatus))
                     .font(.caption2.monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
                     .foregroundStyle(.white.opacity(0.7))
             }
             Spacer()
@@ -126,21 +134,85 @@ struct ContentView: View {
         .padding(.top, 6)
     }
 
+    // MARK: - Preview cards: tabs, hide/show
+
+    private var cardsHeader: some View {
+        HStack(spacing: 10) {
+            if vm.poses.isEmpty {
+                Text("Angles").font(.subheadline.bold())
+            } else {
+                Picker("Previews", selection: Binding(
+                    get: { vm.tab },
+                    set: { tab in
+                        if tab == .poses { Task { await vm.showPoses() } } else { vm.tab = .angles }
+                    })) {
+                    ForEach(DirectorViewModel.Tab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 190)
+            }
+            if vm.busy || vm.posesBusy { ProgressView().tint(.white).scaleEffect(0.8) }
+            Spacer()
+            Button {
+                vm.cardsCollapsed = true
+            } label: {
+                Image(systemName: "chevron.down").font(.subheadline.bold()).foregroundStyle(.white)
+                    .frame(width: 36, height: 36).glassCircle()
+            }
+            .accessibilityLabel("Hide previews")
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private var collapsedCardsBar: some View {
+        Button {
+            vm.cardsCollapsed = false
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "chevron.up")
+                Text("Previews · \(vm.readyCount)/\(vm.totalCount) ready")
+                if vm.busy || vm.posesBusy { ProgressView().tint(.white).scaleEffect(0.7) }
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 16)
+            .frame(height: 38)
+            .glassCapsule()
+        }
+        .accessibilityLabel("Show previews")
+    }
+
     // MARK: - Bottom panel
 
     private var bottomPanel: some View {
         VStack(spacing: 12) {
             if !vm.cards.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 10) {
-                        ForEach(vm.cards) { card in
-                            PreviewCard(card: card, isSelected: vm.selectedID == card.id, accent: accent)
-                                .onTapGesture { vm.toggle(card) }
+                if vm.cardsCollapsed {
+                    collapsedCardsBar.transition(.move(edge: .bottom).combined(with: .opacity))
+                } else {
+                    VStack(spacing: 8) {
+                        cardsHeader
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 10) {
+                                if vm.tab == .angles {
+                                    ForEach(vm.cards) { card in
+                                        PreviewCard(title: card.tip.title, image: card.image, ms: card.ms, failed: card.failed != nil,
+                                                    isSelected: vm.selectedID == card.id, accent: accent)
+                                            .onTapGesture { vm.toggle(card) }
+                                    }
+                                } else {
+                                    ForEach(vm.poses) { card in
+                                        PreviewCard(title: card.pose.title, image: card.image, ms: card.ms, failed: card.failed != nil,
+                                                    waiting: !card.started, isSelected: false, accent: accent)
+                                            .onTapGesture { vm.openPose(card) }
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 16)
                         }
                     }
-                    .padding(.horizontal, 16)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
             if vm.selectedID != nil {
@@ -158,7 +230,7 @@ struct ContentView: View {
 
             if vm.showGeneratePrompt {
                 Button {
-                    Task { await vm.generate() }
+                    Task { await vm.generate(type: coach.typeOverride ?? coach.shootType, forced: coach.typeOverride != nil) }
                 } label: {
                     Label("Generate better angles", systemImage: "sparkles")
                         .font(.headline)
@@ -284,17 +356,23 @@ struct CuePill: View {
 // MARK: - Preview card (image + short title only: the picture is the guidance)
 
 struct PreviewCard: View {
-    let card: DirectorViewModel.Card
+    let title: String
+    let image: UIImage?
+    let ms: Double?
+    let failed: Bool
+    var waiting = false // not started yet (poses render when their tab opens)
     let isSelected: Bool
     let accent: Color
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
             Group {
-                if let image = card.image {
+                if let image {
                     Image(uiImage: image).resizable().scaledToFill()
-                } else if card.failed != nil {
+                } else if failed {
                     Image(systemName: "exclamationmark.triangle").foregroundStyle(.secondary)
+                } else if waiting {
+                    Image(systemName: "figure.stand").font(.largeTitle).foregroundStyle(.white.opacity(0.4))
                 } else {
                     ProgressView().tint(.white)
                 }
@@ -303,15 +381,15 @@ struct PreviewCard: View {
             .background(Color.white.opacity(0.08))
             .clipped()
 
-            Text(card.tip.title)
+            Text(title)
                 .font(.caption.bold())
-                .lineLimit(1)
+                .lineLimit(2)
                 .padding(.horizontal, 8).padding(.vertical, 4)
                 .background(.black.opacity(0.6), in: Capsule())
                 .padding(6)
         }
         .overlay(alignment: .topTrailing) {
-            if let ms = card.ms {
+            if let ms {
                 Text(String(format: "%.1fs", ms / 1000))
                     .font(.caption2.monospacedDigit())
                     .padding(.horizontal, 6).padding(.vertical, 2)
@@ -321,6 +399,93 @@ struct PreviewCard: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(isSelected ? accent : .white.opacity(0.2), lineWidth: isSelected ? 3 : 1))
+    }
+}
+
+// MARK: - Shoot type chip (auto-detected; tap to set it yourself)
+
+struct ShootTypeChip: View {
+    let type: ShootType?
+    let isOverride: Bool
+    let onSelect: (ShootType?) -> Void
+    // State-driven dialog: a SwiftUI Menu gets dismissed by the camera UI's constant re-renders.
+    @State private var choosing = false
+
+    var body: some View {
+        Button {
+            print("[ui] shoot type chip tapped")
+            choosing = true
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: type?.icon ?? "viewfinder")
+                Text(type?.label ?? "Detecting…")
+                Text(isOverride ? "· set" : "· auto").foregroundStyle(.white.opacity(0.6))
+                Image(systemName: "chevron.down").font(.caption2)
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .frame(height: 30)
+            .glassCapsule()
+        }
+        .buttonStyle(.plain)
+        .confirmationDialog("What are you shooting?", isPresented: $choosing, titleVisibility: .visible) {
+            Button("Auto (detect it)") { onSelect(nil) }
+            ForEach(ShootType.allCases) { t in
+                Button(t.label) { onSelect(t) }
+            }
+        }
+        .accessibilityLabel("Shoot type: \(type?.label ?? "detecting"). Tap to change")
+    }
+}
+
+// MARK: - Pose demo (full screen: turn the phone around and show your subject)
+
+struct PoseDemoView: View {
+    let card: DirectorViewModel.PoseCard
+    let original: UIImage?
+    @Environment(\.dismiss) private var dismiss
+    @State private var showOriginal = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // The picture gets all the room above the text, so nothing covers the person.
+            Group {
+                if let image = showOriginal ? original : card.image {
+                    Image(uiImage: image).resizable().scaledToFit()
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .topLeading) {
+                Text(showOriginal ? "BEFORE" : "SHOW THIS TO YOUR SUBJECT")
+                    .font(.caption.bold()).padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(.black.opacity(0.6), in: Capsule()).padding(12)
+            }
+            VStack(spacing: 10) {
+                Text(card.pose.title).font(.largeTitle.bold())
+                Text(card.pose.prompt).font(.body).multilineTextAlignment(.center).foregroundStyle(.white.opacity(0.85))
+                HStack(spacing: 12) {
+                    Button {
+                        showOriginal.toggle()
+                    } label: {
+                        Label(showOriginal ? "Show pose" : "Before", systemImage: "arrow.left.arrow.right")
+                            .padding(.horizontal, 16).frame(height: 44).glassCapsule()
+                    }
+                    Button {
+                        dismiss()
+                    } label: {
+                        Text("Done").bold().padding(.horizontal, 24).frame(height: 44)
+                            .background(ContentView.accent, in: Capsule()).foregroundStyle(.black)
+                    }
+                }
+                .foregroundStyle(.white)
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity)
+        }
+        .foregroundStyle(.white)
+        .background(Color.black.ignoresSafeArea())
+        .statusBarHidden()
     }
 }
 

@@ -128,6 +128,7 @@
 			inputFileListPaths = (
 			);
 			inputPaths = (
+				"$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)",
 			);
 			name = "Point the app at this Mac's server";
 			outputFileListPaths = (

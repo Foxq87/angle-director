@@ -38,6 +38,10 @@ targets:
     postBuildScripts:
       - name: Point the app at this Mac's server
         basedOnDependencyAnalysis: false
+        # Declaring the built Info.plist as input makes Xcode run this AFTER it writes that file;
+        # without it the plist could be regenerated afterwards, silently dropping the token and URL.
+        inputFiles:
+          - $(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)
         script: |
           PLIST="${TARGET_BUILD_DIR}/${INFOPLIST_PATH}"
           # App token (gitignored file, same value as APP_TOKEN in the server's .env / cloud settings).

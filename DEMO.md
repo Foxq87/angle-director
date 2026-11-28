@@ -30,12 +30,13 @@ This starts the server with real fal models, opens an https tunnel, builds the a
 
 ## The demo (about 2 minutes on stage)
 
-1. **Open the app, point it at a person** (a teammate, 1.5–3 m away, good light, plain background). Cues appear at once and change as you move: tilt → "Level the horizon", too far → "Switch to 2x" (tap the pill: it switches lens).
+1. **Open the app, point it at a person** (a teammate, 1.5–3 m away, good light, plain background). The chip under the cue says "Portrait · auto" (point at a cup: "Product"; at the view: "Scenery"); tap it to set the type yourself. Cues appear at once and change as you move: tilt → "Level the horizon", too far → "Switch to 2x" (tap the pill: it switches lens).
 2. **Take a photo** → it's saved → the **"✨ Generate better angles"** pop-up appears. Tap it.
 3. **3 previews arrive** in parallel, each with its latency badge ("Low hero angle", "45° side", …). Say: "These were rendered by fal's multi-angle model from my photo, under 2 cents each." The "Low hero angle" card lands first; the other two follow. Render time swings with fal's load (9–70 s per card on hackathon day), so do a warm-up Generate right before you present, and have the backup clip ready.
-4. **Tap a preview** → it becomes a ghost over the camera. Drag the slider to fade it. The cues now steer toward that target (e.g. a low-angle target → "Get to knee level", "Tilt up slightly").
-5. **Move until it matches, take the final photo.** Show the first and final shots in the Photos app if there's time.
-6. Point at the header: "about 5 cents for everything you just saw."
+4. **Portrait? Open the Poses tab:** the same person in 3 suggested poses. Tap one and turn the phone around: "show this to your subject". Then back to Angles.
+5. **Tap a preview** → it becomes a ghost over the camera. Drag the slider to fade it. The cues now steer toward that target (e.g. a low-angle target → "Get to knee level", "Tilt up slightly").
+6. **Move until it matches, take the final photo.** Show the first and final shots in the Photos app if there's time.
+7. Point at the header: "about 5 cents for everything you just saw."
 
 ## Always-on server (fixes "OFFLINE" for good)
 

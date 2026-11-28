@@ -4,6 +4,10 @@
 
 Other camera assistants say "move up". Angle Director shows you the better photo before you take it.
 
+**It knows what you're shooting.** A chip under the cue shows Portrait, Product or Scenery (detected live, or set it yourself), and both the live cues and the suggested angles follow that type's playbook: headroom and 2x for people, fill-the-frame and a raised 3/4 view for products, a dead-level horizon and foreground depth for scenery.
+
+**It suggests poses.** For portraits, a Poses tab shows the *same person* in 3 suggested poses (e.g. "Look over your shoulder", "Hand in pocket"), rendered by fal from your photo. Tap one to show it full screen to your subject. Previews can be tucked away while they render.
+
 Built for the fal Generative Media Hackathon (Istanbul, Nov 2026), Dev track.
 
 ```
@@ -29,6 +33,7 @@ Tap a preview → ghost overlay + target-aware cues (/api/live gets the target a
 | Level, tilt, subject position and size (10 Hz) | **Apple CoreMotion + Vision** on the phone (horizon, face and human rectangles, attention saliency) | Instant and free. Geometry problems don't need a cloud model, and a 10 Hz loop can't wait for a network round trip | ~0 ms | $0 |
 | Live creative cue (every ~3.5 s, only when the scene changed) | `openrouter/router/vision` → **`google/gemini-3.1-flash-lite`** | The fastest and cheapest current Gemini vision model. One 384 px frame, temperature 0, `max_tokens` 60, strict JSON | measured 1.1–1.7 s warm | $0.00033 per call (measured) |
 | Plan 3 better angles (once per photo) | `openrouter/router/vision` → **`google/gemini-2.5-flash`** | Smarter than Flash-Lite at composition, and it returns numbers that feed the angle model 1:1. The newer 3.5/3.8 Flash only run in reasoning mode on fal: slower, and rejected without it | measured 4.5 s | $0.00055 (measured) |
+| Pose demos for portraits (3, on demand) | **`fal-ai/qwen-image-edit-2511-multiple-angles`** with the camera kept still and the pose in `additional_prompt` | Follows pose instructions well (tested) and needs no extra key permission; set `POSE_MODEL` to a dedicated editor such as `fal-ai/nano-banana/edit` if your key allows it | ~10–60 s each (fal load) | $0.011 each at 640 px |
 | Render each new viewpoint (3 via fal's queue) | **`fal-ai/qwen-image-edit-2511-multiple-angles`** | Takes exact `horizontal_angle`, `vertical_angle` and `zoom`, so the director's plan maps directly to a picture. 10 steps (default 28) with `acceleration: regular`: about 3× faster with no visible loss | measured ~12 s each; 2 run at once on our account, so the 3rd lands at ~30 s | $0.017 each at 768 px (measured) |
 
 **Generate is scheduled around fal's per-account limit (2 requests at once):** a "Low hero angle" preview starts the moment you tap, while Gemini plans 2 other angles; the server hands its 2 fal slots to the planner and previews first and skips cloud cues until they finish (the phone's own cues keep running). Measured: first card 9.5 s instead of 21 s, all three 36 s instead of 54 s, zero "limit reached" errors. Render time itself depends on fal's load: the same 640 px preview took 9 s, 36 s and 68 s within ten minutes on hackathon day.
@@ -62,8 +67,9 @@ scripts/demo.sh --install        # server + https tunnel + build, install and la
 
 | Endpoint | Body | Returns |
 |---|---|---|
-| `POST /api/live` | `{image, target?}` | `{cue, kind, zoom?, ms, cost}`; `kind` ∈ `height, zoom, tilt, position, distance, ok` |
-| `POST /api/direct` | `{image}` | `{tips: [{title, horizontal_angle, vertical_angle, zoom}] ×3, image_url, ms, cost}` |
+| `POST /api/live` | `{image, target?, context: {type_hint, forced, zoom, zooms, last_cue}}` | `{type, cue, kind, zoom?, ms, cost}`; `type` ∈ `person, product, view`; `kind` ∈ `height, zoom, tilt, position, distance, pose, ok` |
+| `POST /api/direct` | `{image, count?, taken?, type?}` | `{type, tips: [{title, horizontal_angle, vertical_angle, zoom}], poses: [{title, prompt}] (people only), image_url, ms, cost}` |
 | `POST /api/preview` | `{image, tip}` | `{url, ms, cost}` |
+| `POST /api/pose` | `{image, pose: {title, prompt}}` | `{url, ms, cost}`: the same person in that pose |
 | `GET /api/stats` | header `x-session-id` | calls, cost and latency per route for that session |
 | `GET /api/health` | | `{ok, mock, models}`; the app shows LIVE / MOCK / OFFLINE from it |
